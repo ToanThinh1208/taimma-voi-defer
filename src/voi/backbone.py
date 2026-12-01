@@ -17,17 +17,24 @@ def transform(cfg):
 
 
 class Frames(Dataset):
-    def __init__(self, root, paths, labels, mode, cfg, with_quality=False):
+    def __init__(self, root, paths, labels, mode, cfg, with_quality=False, log_roi_areas=None):
         self.root, self.paths, self.labels = root, list(paths), list(labels)
         self.mode, self.cfg, self.convert = mode, cfg, transform(cfg)
         self.with_quality = with_quality
+        self.log_roi_areas = None if log_roi_areas is None else list(log_roi_areas)
+        self.window = int(cfg.get("local_contrast_window", 7))
 
     def __len__(self):
         return len(self.paths)
 
     def __getitem__(self, index):
         img = read_image(self.root / self.paths[index], self.mode, self.cfg)
-        return self.convert(img), self.labels[index], quality(img) if self.with_quality else 0
+        if self.with_quality:
+            roi = 0.0 if self.log_roi_areas is None else self.log_roi_areas[index]
+            feat = quality(img, roi, self.window)
+        else:
+            feat = 0.0
+        return self.convert(img), self.labels[index], feat
 
 
 def make_model(cfg, pretrained):
@@ -42,9 +49,38 @@ def checkpoint_meta(cfg, split_key, seed):
             **{k: cfg[k] for k in keys}}
 
 
+def _split_train_val(train, seed, val_fraction):
+    rng = np.random.default_rng(seed)
+    val_indices = []
+    for _, group in train.groupby("class_id"):
+        if len(group) < 2:
+            continue
+        ids = rng.permutation(group.index)
+        n_val = min(len(ids) - 1, max(1, round(len(ids) * val_fraction)))
+        val_indices.extend(ids[:n_val].tolist())
+    val_mask = train.index.isin(val_indices)
+    return train[~val_mask].reset_index(drop=True), train[val_mask].reset_index(drop=True)
+
+
+def _eval_loss(model, loader, device, use_amp):
+    total_loss = 0.0
+    total_items = 0
+    model.eval()
+    with torch.inference_mode():
+        for x, y, _ in loader:
+            x, y = x.to(device), y.to(device)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                loss = nn.functional.cross_entropy(model(x), y, reduction="sum")
+            total_loss += float(loss.item())
+            total_items += int(y.size(0))
+    return total_loss / max(1, total_items)
+
+
 def prepare_model(root, table, cfg, seed, split_key, device, folder, external, progress):
     meta = checkpoint_meta(cfg, split_key, seed)
-    recipe = digest({k: cfg[k] for k in ("epochs", "learning_rate", "batch_size", "imagenet")})
+    recipe_keys = ("epochs", "early_stopping_patience", "learning_rate", "weight_decay",
+                   "batch_size", "imagenet", "amp", "train_val_fraction")
+    recipe = digest({k: cfg[k] for k in recipe_keys})
     local = folder / f"resnet18-{digest([meta, recipe])}.pt"
     external_path = Path(external) / f"seed-{seed}.pt" if external else None
     path = external_path if external_path and external_path.exists() else local
@@ -54,30 +90,79 @@ def prepare_model(root, table, cfg, seed, split_key, device, folder, external, p
             raise ValueError(f"Incompatible checkpoint metadata: {path}")
         model = make_model(cfg, False)
         model.load_state_dict(state["state_dict"], strict=True)
+        train_stats = dict(state.get("train_stats", {}))
     else:
         torch.manual_seed(seed)
         model = make_model(cfg, cfg["imagenet"]).to(device)
         train = table[table.split.eq("train")]
-        frames = Frames(root, [*train.frame0, *train.frame15], list(train.class_id) * 2, "clean", cfg)
-        loader = DataLoader(frames, batch_size=cfg["batch_size"], shuffle=True,
-                            generator=torch.Generator().manual_seed(seed))
-        opt = torch.optim.AdamW(model.parameters(), lr=cfg["learning_rate"])
-        model.train()
+        tr_fit, tr_val = _split_train_val(train, seed, cfg["train_val_fraction"])
+        fit_frames = Frames(root, [*tr_fit.frame0, *tr_fit.frame15], list(tr_fit.class_id) * 2, "clean", cfg)
+        fit_loader = DataLoader(fit_frames, batch_size=cfg["batch_size"], shuffle=True,
+                                generator=torch.Generator().manual_seed(seed))
+        val_loader = None
+        if len(tr_val) > 0:
+            val_frames = Frames(root, [*tr_val.frame0, *tr_val.frame15], list(tr_val.class_id) * 2, "clean", cfg)
+            val_loader = DataLoader(val_frames, batch_size=cfg["batch_size"], shuffle=False)
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg["learning_rate"],
+                                weight_decay=cfg["weight_decay"])
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["epochs"])
+        use_amp = bool(cfg.get("amp", True) and device.type == "cuda")
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        best_val_loss = float("inf")
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        stale = 0
+        epochs_ran = 0
+        patience = int(cfg["early_stopping_patience"])
         start = time.monotonic()
         for epoch in range(cfg["epochs"]):
-            for x, y, _ in loader:
+            model.train()
+            for x, y, _ in fit_loader:
                 progress(None, 0)
                 opt.zero_grad(set_to_none=True)
-                loss = nn.functional.cross_entropy(model(x.to(device)), y.to(device))
-                loss.backward()
-                opt.step()
+                x, y = x.to(device), y.to(device)
+                if use_amp:
+                    with torch.amp.autocast("cuda", enabled=True):
+                        loss = nn.functional.cross_entropy(model(x), y)
+                    scaler.scale(loss).backward()
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss = nn.functional.cross_entropy(model(x), y)
+                    loss.backward()
+                    opt.step()
+            scheduler.step()
+            epochs_ran = epoch + 1
+            if val_loader is not None:
+                val_loss = _eval_loss(model, val_loader, device, use_amp)
+                if val_loss < best_val_loss - 1e-6:
+                    best_val_loss = val_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    stale = 0
+                else:
+                    stale += 1
+            else:
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             sync(device)
             remaining = (time.monotonic() - start) / (epoch + 1) * (cfg["epochs"] - epoch - 1)
             progress(f"epoch {epoch + 1}/{cfg['epochs']}", remaining)
+            if val_loader is not None and stale >= patience:
+                break
+        model.load_state_dict(best_state, strict=True)
+        train_seconds = float(time.monotonic() - start)
+        peak_vram_mb = (float(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
+                        if device.type == "cuda" else 0.0)
+        train_stats = {
+            "epochs_ran": int(epochs_ran),
+            "best_val_loss": None if not np.isfinite(best_val_loss) else float(best_val_loss),
+            "train_seconds": train_seconds,
+            "peak_vram_mb": peak_vram_mb,
+        }
         tmp = local.with_suffix(".tmp")
-        torch.save({"meta": meta, "state_dict": model.state_dict()}, tmp)
+        torch.save({"meta": meta, "state_dict": best_state, "train_stats": train_stats}, tmp)
         os.replace(tmp, local)
-    return model.to(device).eval(), file_hash(path), path
+    return model.to(device).eval(), file_hash(path), path, train_stats
 
 
 def sync(device):
@@ -95,7 +180,9 @@ def cached_frames(root, table, model, device, cfg, folder, identity, frame, mode
             if str(data["key"]) == key and data["logits"].shape == expected:
                 return data["logits"], data["q"]
         raise ValueError(f"Invalid cache {path}")
-    ds = Frames(root, table[f"frame{frame}"], table.class_id, mode, cfg, with_quality=frame == 0)
+    roi_areas = table.log_roi_area.to_numpy() if frame == 0 else None
+    ds = Frames(root, table[f"frame{frame}"], table.class_id, mode, cfg,
+                with_quality=frame == 0, log_roi_areas=roi_areas)
     logits, q = [], []
     for x, _, features in DataLoader(ds, batch_size=1):
         check_time()

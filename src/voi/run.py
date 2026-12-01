@@ -5,7 +5,7 @@ import os
 import platform
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict
 from pathlib import Path
 
@@ -16,11 +16,11 @@ import torchvision
 import yaml
 
 from .backbone import cached_frames, make_model, prepare_model
-from .benchmark import Online, evaluate, profile
+from .benchmark import Online, calibrate_latency_tolerance, evaluate, profile
 from .data import CONDITIONS, OOD, dataset_root, digest, file_hash, manifest
-from .policies import calibrate
+from .policies import calibrate, rq1_sensitivity, rq2_deferral_curve
 from .report import reports, write_table
-from .routers import examples, fit
+from .routers import examples, select_hyperparams
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -28,7 +28,7 @@ REPO = Path(__file__).resolve().parents[2]
 def save_json(path, obj):
     data = json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(data + "\n")
+    tmp.write_text(data + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -38,13 +38,18 @@ class TimeBudget(Exception):
 
 def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previous=None, device=None):
     started = time.monotonic()
-    cfg = yaml.safe_load(Path(config).read_text())
+    cfg = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
     if not (0 < cfg["report_reserve_hours"] < cfg["hours"] and
-            0 <= cfg["acquire_budget"] <= 1 and cfg["cost_per_ms"] >= 0 and
-            cfg["profile_tracks"] > 0 and cfg["epochs"] > 0 and cfg["folds"] >= 2 and
-            cfg["bootstrap_samples"] > 0 and cfg["image_size"] >= 16 and
+            0 <= cfg["acquire_budget"] <= 1 and 0 <= cfg["defer_budget"] <= 1 and
+            cfg["cost_per_ms"] >= 0 and cfg["profile_tracks"] > 0 and
+            cfg["epochs"] > 0 and cfg["early_stopping_patience"] > 0 and
+            cfg["folds"] >= 2 and cfg["bootstrap_samples"] > 0 and
+            cfg["image_size"] >= 16 and cfg["local_contrast_window"] >= 3 and
             cfg["motion_width"] > 0 and cfg["motion_width"] % 2 == 1 and
-            cfg["crop"] == "full_frame" and cfg["fusion"] == "mean_logits" and cfg["seeds"]):
+            cfg["crop"] == "full_frame" and cfg["fusion"] == "mean_logits" and
+            0 < cfg["dev_fit_fraction"] < 1 and 0 < cfg["dev_cal_fraction"] < 1 and
+            0 < cfg["eval_fraction"] < 1 and 0 < cfg["train_val_fraction"] < 1 and
+            cfg["seeds"]):
         raise ValueError("Invalid experiment configuration")
     deadline = started + 3600 * (cfg["hours"] - cfg["report_reserve_hours"])
     out = Path(out)
@@ -70,7 +75,7 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
     identity = digest([cfg, split_sha, inputs, code_sha, runtime, external_sha])
     prov = out / "provenance.json"
     if prov.exists():
-        provenance = json.loads(prov.read_text())
+        provenance = json.loads(prov.read_text(encoding="utf-8"))
         if provenance["identity"] != identity:
             raise ValueError("Results belong to a different protocol/input/runtime. Use a new output directory.")
     else:
@@ -81,7 +86,7 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
     write_table(table, out / "manifest.csv")
     protocol = dict(config=cfg, conditions=CONDITIONS, ood=OOD, seeds={})
     if (out / "protocol.json").exists():
-        protocol = json.loads((out / "protocol.json").read_text())
+        protocol = json.loads((out / "protocol.json").read_text(encoding="utf-8"))
     save_json(out / "protocol.json", protocol)
     torch.set_num_threads(min(2, torch.get_num_threads()))
     torch.backends.cudnn.benchmark = False
@@ -102,49 +107,85 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
         if eta and time.monotonic() + eta >= deadline:
             raise TimeBudget(f"ETA của seed {seed} vượt ngân sách.")
 
-    def prepare(seed, device):
+    def prepare(seed, target_device):
         folder = out / "cache" / str(seed)
         folder.mkdir(parents=True, exist_ok=True)
-        model, sha, path = prepare_model(root, table, cfg, seed, split_sha, device, folder,
-                                       checkpoints, lambda stage, eta: note(seed, stage, eta))
-        online = Online(root, model, device, cfg)
+        model, sha, path, train_stats = prepare_model(
+            root, table, cfg, seed, split_sha, target_device, folder,
+            checkpoints, lambda stage, eta: note(seed, stage, eta)
+        )
+        online = Online(root, model, target_device, cfg)
         cache = {}
         key = dict(run=identity, config=digest(cfg), split=split_sha, seed=seed, checkpoint=sha,
-                   corruption=cfg["corruption_version"])
+                   corruption=cfg["corruption_version"], features="roi-lap-lc-v1")
+
         def fill(modes):
             for pair in modes.values():
                 for frame, mode in zip((0, 15), pair):
                     if (frame, mode) not in cache:
                         note(seed, f"cache F{frame} {mode}")
-                        cache[frame, mode] = cached_frames(root, table, model, device, cfg, folder,
-                                                           key, frame, mode, check_time)
-        fill(CONDITIONS)
-        return online, sha, path, fill, cache
+                        cache[frame, mode] = cached_frames(
+                            root, table, model, target_device, cfg, folder,
+                            key, frame, mode, check_time
+                        )
 
-    def costs_for(seed, device):
-        # Same architecture and preprocessing as the trained model. The timed gate
-        # probe uses the same scaler + ridge implementation as the fitted gate.
+        fill(CONDITIONS)
+        return online, sha, path, fill, cache, train_stats
+
+    def costs_for(seed, target_device):
+        # Same architecture and preprocessing as the trained model. The timed probes
+        # mirror the scaler + ridge dimensions of gate, g0, and g1.
         folder = out / "cache" / str(seed)
         folder.mkdir(parents=True, exist_ok=True)
         costs_path = folder / "costs.json"
         if not costs_path.exists():
-            online = Online(root, make_model(cfg, False).to(device).eval(), device, cfg)
-            profile_log, costs = profile(online, table[table.split.eq("train")], cfg, seed)
+            sample_src = table[table.split.eq("dev_fit")]
+            if len(sample_src) == 0:
+                sample_src = table[table.split.eq("train")]
+            online = Online(root, make_model(cfg, False).to(target_device).eval(), target_device, cfg)
+            profile_log, costs = profile(online, sample_src, cfg, seed)
             write_table(profile_log, folder / "profile.csv")
             save_json(costs_path, costs)
         write_table(pd.concat([pd.read_csv(p) for p in sorted(out.glob("cache/*/profile.csv"))]),
                     out / "cost_profile.csv")
-        return json.loads(costs_path.read_text())
+        return json.loads(costs_path.read_text(encoding="utf-8"))
 
     parts = out / "parts"
     parts.mkdir(exist_ok=True)
+    secondary_gpu_s = 0.0
+
+    def latency_cal_for(seed, online, cal_offline, conf_rule, routers):
+        folder = out / "cache" / str(seed)
+        folder.mkdir(parents=True, exist_ok=True)
+        lat_path = folder / "latency_cal.json"
+        lat_key = digest([identity, asdict(conf_rule), int(cfg.get("cal_timing_repeats", 3))])
+        if lat_path.exists():
+            cached = json.loads(lat_path.read_text(encoding="utf-8"))
+            if cached.get("key") != lat_key:
+                raise ValueError(f"Incompatible latency calibration cache: {lat_path}")
+            return cached["data"]
+        data = calibrate_latency_tolerance(
+            online, cal_offline, CONDITIONS, conf_rule, routers, cfg, seed, check_time
+        )
+        save_json(lat_path, {"key": lat_key, "data": data})
+        return data
 
     def publish(status):
+        sens_logs = sorted(parts.glob("sensitivity-*.csv"))
+        if sens_logs:
+            write_table(pd.concat([pd.read_csv(p) for p in sens_logs], ignore_index=True),
+                        out / "rq1_sensitivity.csv")
+        rq2_curve_logs = sorted(parts.glob("rq2-curve-*.csv"))
+        if rq2_curve_logs:
+            write_table(pd.concat([pd.read_csv(p) for p in rq2_curve_logs], ignore_index=True),
+                        out / "rq2_sensitivity.csv")
         logs = sorted(parts.glob("*.parquet"))
+        gpu_hours = ((time.monotonic() - started) + secondary_gpu_s) / 3600.0 if dev.type == "cuda" else 0.0
         if logs:
-            reports(out, pd.concat([pd.read_parquet(p) for p in logs], ignore_index=True), cfg, status)
+            reports(out, pd.concat([pd.read_parquet(p) for p in logs], ignore_index=True),
+                    cfg, status, protocol=protocol, gpu_hours=gpu_hours)
         else:
-            (out / "summary.md").write_text("# VOI-Defer\n\n" + status + "\n")
+            (out / "summary.md").write_text("# VOI-Defer\n\n" + status + "\n", encoding="utf-8")
 
     def measure(seed, conditions, offline, online, rules, routers, costs):
         for condition in conditions:
@@ -154,11 +195,17 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             note(seed, "online " + condition)
             block = offline[offline.split.eq("eval") & offline.condition.eq(condition)]
             log = evaluate(online, block, conditions, rules, routers, cfg, seed, check_time)
-            gate_cost = log.policy.isin(["gate", "mlp"]) * costs["gate"]
-            log["cost_ms_est"] = gate_cost + log.acquire * costs["quality"] + log.defer * costs["defer"]
-            log["utility"] = log.correct.astype(int) - cfg["cost_per_ms"] * log.cost_ms_est
+            gate_cost = log.policy.isin(["gate", "gate_no_qcost", "gate_rq2"]) * costs["gate"]
+            extra_defer = log.defer & (~log.policy.eq("frame15"))
+            log["cost_ms_est"] = gate_cost + log.acquire * costs["quality"] + extra_defer * costs["defer"]
+            log["utility"] = log.correct.astype(int) - routers.lam * log.cost_ms_est
             write_table(log, path)
             publish("Pilot đang chạy. Bảng gồm những điều kiện đã đo xong.")
+
+    def prepare_timed(seed, target_device):
+        t0 = time.monotonic()
+        res = prepare(seed, target_device)
+        return res, time.monotonic() - t0
 
     seeds = cfg["seeds"]
     status = "Đã hoàn thành các seed và điều kiện được cấu hình."
@@ -170,47 +217,69 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             secondary = dev.type == "cuda" and torch.cuda.device_count() >= 2 and i == 1
             assigned = torch.device(f"cuda:{1 - (dev.index or 0)}") if secondary and dev.index in (None, 0, 1) else dev
             if prepared is not None:
-                payload = prepared.result()
+                payload, elapsed_gpu1 = prepared.result()
+                secondary_gpu_s += elapsed_gpu1
                 prepared = None
             else:
                 payload = None
             costs = costs_for(seed, assigned)
-            online, sha, path, fill, cache = payload or prepare(seed, assigned)
+            online, sha, path, fill, cache, train_stats = payload or prepare(seed, assigned)
             provenance["checkpoints"][str(seed)] = dict(sha256=sha, path=str(path), device=str(assigned))
             save_json(prov, provenance)
+
             examples_id = examples(table, cache, CONDITIONS)
-            defer_cost = costs["defer"] * cfg["cost_per_ms"]
-            routers = fit(examples_id[examples_id.split.eq("train")], cfg, seed, defer_cost)
-            dev_rows = routers.offline(examples_id[examples_id.split.eq("dev")])
-            rules, oracle = calibrate(dev_rows, cfg, cfg["cost_per_ms"] * costs["quality"])
-            locked = dict(rules=[asdict(r) for r in rules], oracle=oracle, costs_ms=costs,
-                          defer_cost=defer_cost)
+            dev_fit_rows = examples_id[examples_id.split.eq("dev_fit")]
+            dev_cal_rows = examples_id[examples_id.split.eq("dev_cal")]
+            routers, hp_grid = select_hyperparams(dev_fit_rows, dev_cal_rows, cfg, seed, costs)
+            cal_offline = routers.offline(dev_cal_rows)
+            rules, oracle = calibrate(cal_offline, cfg, routers, costs, seed)
+            conf_rule = next(r for r in rules if r.name == "confidence")
+            latency_cal = latency_cal_for(seed, online, cal_offline, conf_rule, routers)
+            locked = dict(
+                rules=[asdict(r) for r in rules],
+                oracle=oracle,
+                costs_ms=costs,
+                defer_cost=routers.defer_cost,
+                lam=routers.lam,
+                alpha=routers.alpha,
+                hp_grid=hp_grid,
+                latency_cal=latency_cal,
+                train_stats=train_stats,
+            )
             if str(seed) in protocol["seeds"] and protocol["seeds"][str(seed)] != locked:
                 raise ValueError("Calibration differs from saved protocol")
             protocol["seeds"][str(seed)] = locked
             save_json(out / "protocol.json", protocol)
-            measure(seed, CONDITIONS, routers.offline(examples_id[examples_id.split.eq("eval")]),
-                    online, rules, routers, costs)
+
+            eval_id = routers.offline(examples_id[examples_id.split.eq("eval")])
+            sens_df = rq1_sensitivity(cal_offline, eval_id, cfg, routers, costs, seed)
+            write_table(sens_df, parts / f"sensitivity-{seed}.csv")
+            rq2_curve_df = rq2_deferral_curve(cal_offline, eval_id, cfg, routers, costs, seed)
+            write_table(rq2_curve_df, parts / f"rq2-curve-{seed}.csv")
+
+            measure(seed, CONDITIONS, eval_id, online, rules, routers, costs)
             if oracle["oracle_accuracy_gain_pp"] < 1.0:
-                status = f"Pilot dừng mở rộng ở seed {seed}. Oracle trên dev có dư địa dưới 1 điểm %."
+                status = f"Pilot dừng mở rộng ở seed {seed}. Oracle trên dev_cal có dư địa dưới 1 điểm %."
                 break
             duration = time.monotonic() - seed_start
             next_fits = time.monotonic() + duration * 1.5 < deadline
             if i == 0 and len(seeds) > 1 and dev.type == "cuda" and dev.index in (None, 0, 1) and len(devices) >= 2 and next_fits:
                 # Overlap only offline work. Join the other GPU before online timing.
-                prepared = pool.submit(prepare, seeds[1], torch.device(f"cuda:{1 - (dev.index or 0)}"))
+                prepared = pool.submit(prepare_timed, seeds[1], torch.device(f"cuda:{1 - (dev.index or 0)}"))
             if time.monotonic() + duration / 4 >= deadline:
                 raise TimeBudget("ETA cho motion blur vượt ngân sách còn lại.")
             fill(OOD)
             if prepared is not None:
-                prepared.result()
+                # Ensure secondary GPU finishes before online timing without consuming payload yet.
+                wait([prepared])
             ood = examples(table, cache, OOD)
             measure(seed, OOD, routers.offline(ood[ood.split.eq("eval")]), online, rules, routers, costs)
             if cfg["optional_throughput"] and i == len(seeds) - 1 and time.monotonic() + duration / 4 < deadline:
                 rows = list(table[table.split.eq("eval")].itertuples())
-                rate = online.throughput(rows, CONDITIONS["clean_clean"], rules[-1], routers)
+                target_rule = next(r for r in rules if r.name == "gate_rq2")
+                rate = online.throughput(rows, CONDITIONS["clean_clean"], target_rule, routers)
                 write_table(pd.DataFrame([dict(seed=seed, batch_size=32, condition="clean_clean",
-                                               policy="gate", tracks_per_s=rate)]), out / "throughput.csv")
+                                               policy=target_rule.name, tracks_per_s=rate)]), out / "throughput.csv")
             if i + 1 < len(seeds) and not next_fits:
                 raise TimeBudget("ETA cho seed tiếp theo vượt ngân sách còn lại.")
     except TimeBudget as exc:
