@@ -7,6 +7,7 @@ import torch
 
 from .backbone import sync, transform
 from .data import quality, read_image
+from .fusion import fuse_logits_np
 from .policies import offline_outcomes
 from .routers import CHEAP, cheap, ridge, ridge_gate, ridge_interact
 
@@ -75,7 +76,10 @@ class Online:
         if defer:
             second = self.read(row.frame15, modes[1])
             n_read15 += 1
-            logits = logits + self.infer([second])[0]
+            logits15 = self.infer([second])[0]
+            f_mode = rule.fusion_mode if rule is not None else "mean"
+            f_tau = rule.fusion_tau if rule is not None else 2.0
+            logits = fuse_logits_np(logits, logits15, mode=f_mode, tau=f_tau)
         pred = int(logits.argmax())
         sync(self.device)
         return {
@@ -109,7 +113,8 @@ class Online:
                 if rule.defer(x, q, row.log_roi_area, row.track_id, routers, bought, cond):
                     take.append(i)
             if take:
-                logits[take] += self.infer([self.read(chunk[i].frame15, modes[1]) for i in take])
+                logits15 = self.infer([self.read(chunk[i].frame15, modes[1]) for i in take])
+                logits[take] = fuse_logits_np(logits[take], logits15, mode=rule.fusion_mode, tau=rule.fusion_tau)
             logits.argmax(1)
         sync(self.device)
         return len(rows) * 1e9 / (perf_counter_ns() - start)
@@ -221,6 +226,9 @@ def evaluate(online, offline, modes, rules, routers, cfg, seed, check_time):
                 class_id=r.class_id,
                 policy=rule.name,
                 policy_family=rule.family,
+                router=rule.base_router(),
+                fusion_mode=rule.fusion_mode,
+                fusion_tau=float(rule.fusion_tau),
                 max_prob=r.max_prob,
                 norm_entropy=r.norm_entropy,
                 g0=r.g0,

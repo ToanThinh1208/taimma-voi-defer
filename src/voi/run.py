@@ -18,9 +18,13 @@ import yaml
 from .backbone import cached_frames, make_model, prepare_model
 from .benchmark import Online, calibrate_latency_tolerance, evaluate, profile
 from .data import CONDITIONS, OOD, dataset_root, digest, file_hash, manifest
-from .policies import calibrate, rq1_sensitivity, rq2_deferral_curve
+from .fusion import FUSION_MODES, tune_fusion_tau
+from .policies import calibrate, calibrate_direction2, fusion_deferral_curve, rq1_sensitivity
 from .report import reports, write_table
-from .routers import examples, select_hyperparams
+from .routers import (
+    Routers, examples, offline_all_modes, resolve_routers,
+    select_hyperparams, select_zero_cost_routers,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -51,6 +55,20 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             0 < cfg["eval_fraction"] < 1 and 0 < cfg["train_val_fraction"] < 1 and
             cfg["seeds"]):
         raise ValueError("Invalid experiment configuration")
+    fusion_modes = list(cfg.get("fusion_modes", FUSION_MODES))
+    primary_fusion = str(cfg.get("primary_fusion", "entropy_weighted"))
+    tau_grid = [float(v) for v in cfg.get("tau_grid", [0.5, 1.0, 2.0, 4.0, 8.0])]
+    tau_tune_scope = str(cfg.get("tau_tune_scope", "always_both"))
+    early_stop_oracle = bool(cfg.get("early_stop_oracle", False))
+    include_legacy_policies = bool(cfg.get("include_legacy_policies", False))
+    if not fusion_modes or any(m not in FUSION_MODES for m in fusion_modes):
+        raise ValueError("Invalid fusion_modes configuration")
+    if primary_fusion not in fusion_modes:
+        raise ValueError("primary_fusion must be included in fusion_modes")
+    if not tau_grid or any(t <= 0 for t in tau_grid):
+        raise ValueError("tau_grid must contain positive temperatures")
+    if tau_tune_scope not in ("always_both", "conf_budget"):
+        raise ValueError("tau_tune_scope must be always_both or conf_budget")
     deadline = started + 3600 * (cfg["hours"] - cfg["report_reserve_hours"])
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -188,6 +206,7 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             (out / "summary.md").write_text("# VOI-Defer\n\n" + status + "\n", encoding="utf-8")
 
     def measure(seed, conditions, offline, online, rules, routers, costs):
+        primary_r = resolve_routers(routers, primary_fusion)
         for condition in conditions:
             path = parts / f"{seed}-{condition}.parquet"
             if path.exists():
@@ -196,9 +215,10 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             block = offline[offline.split.eq("eval") & offline.condition.eq(condition)]
             log = evaluate(online, block, conditions, rules, routers, cfg, seed, check_time)
             gate_cost = log.policy.isin(["gate", "gate_no_qcost", "gate_rq2"]) * costs["gate"]
-            extra_defer = log.defer & (~log.policy.eq("frame15"))
+            is_f15 = log["router"].eq("frame15") if "router" in log.columns else log["policy"].eq("frame15")
+            extra_defer = log.defer & (~is_f15)
             log["cost_ms_est"] = gate_cost + log.acquire * costs["quality"] + extra_defer * costs["defer"]
-            log["utility"] = log.correct.astype(int) - routers.lam * log.cost_ms_est
+            log["utility"] = log.correct.astype(int) - primary_r.lam * log.cost_ms_est
             write_table(log, path)
             publish("Pilot đang chạy. Bảng gồm những điều kiện đã đo xong.")
 
@@ -227,22 +247,72 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             provenance["checkpoints"][str(seed)] = dict(sha256=sha, path=str(path), device=str(assigned))
             save_json(prov, provenance)
 
-            examples_id = examples(table, cache, CONDITIONS)
+            locked_taus, tau_tuning = tune_fusion_tau(
+                table, cache, CONDITIONS, tau_grid,
+                defer_budget=cfg["defer_budget"], scope=tau_tune_scope,
+            )
+            examples_id = examples(
+                table, cache, CONDITIONS,
+                fusion_modes=fusion_modes, locked_taus=locked_taus, primary_fusion=primary_fusion,
+            )
             dev_fit_rows = examples_id[examples_id.split.eq("dev_fit")]
             dev_cal_rows = examples_id[examples_id.split.eq("dev_cal")]
-            routers, hp_grid = select_hyperparams(dev_fit_rows, dev_cal_rows, cfg, seed, costs)
-            cal_offline = routers.offline(dev_cal_rows)
-            rules, oracle = calibrate(cal_offline, cfg, routers, costs, seed)
-            conf_rule = next(r for r in rules if r.name == "confidence")
-            latency_cal = latency_cal_for(seed, online, cal_offline, conf_rule, routers)
+
+            routers_by_mode = {}
+            hp_grid = []
+            for mode in fusion_modes:
+                r_mode, mode_records = select_zero_cost_routers(
+                    dev_fit_rows, dev_cal_rows, cfg, seed, costs, fusion_mode=mode
+                )
+                routers_by_mode[mode] = r_mode
+                hp_grid.extend(mode_records)
+
+            cal_offline = offline_all_modes(dev_cal_rows, routers_by_mode, primary_fusion)
+            rules = calibrate_direction2(
+                cal_offline, cfg, routers_by_mode, costs, seed,
+                fusion_modes, locked_taus, primary_fusion,
+            )
+            oracle = None
+            if include_legacy_policies:
+                legacy_routers, legacy_hp = select_hyperparams(dev_fit_rows, dev_cal_rows, cfg, seed, costs)
+                legacy_cal = legacy_routers.offline(dev_cal_rows)
+                legacy_rules, oracle = calibrate(legacy_cal, cfg, legacy_routers, costs, seed)
+                existing_names = {r.name for r in rules}
+                for lr in legacy_rules:
+                    if lr.name not in existing_names:
+                        rules.append(lr)
+                legacy_mode = "mean" if "mean" in routers_by_mode else primary_fusion
+                routers_by_mode[legacy_mode] = Routers(
+                    g0=legacy_routers.g0,
+                    g1=legacy_routers.g1,
+                    g1_roi=legacy_routers.g1_roi,
+                    mlp_u=legacy_routers.mlp_u,
+                    gate=legacy_routers.gate,
+                    defer_cost=legacy_routers.defer_cost,
+                    lam=legacy_routers.lam,
+                    alpha=legacy_routers.alpha,
+                )
+                cal_offline = offline_all_modes(dev_cal_rows, routers_by_mode, primary_fusion)
+                hp_grid.extend(legacy_hp)
+
+            conf_rule = next(
+                (r for r in rules if r.name == "confidence__mean"),
+                next(r for r in rules if r.base_router() == "confidence"),
+            )
+            latency_cal = latency_cal_for(seed, online, cal_offline, conf_rule, routers_by_mode)
+            primary_r = routers_by_mode[primary_fusion]
             locked = dict(
                 rules=[asdict(r) for r in rules],
                 oracle=oracle,
                 costs_ms=costs,
-                defer_cost=routers.defer_cost,
-                lam=routers.lam,
-                alpha=routers.alpha,
+                defer_cost=primary_r.defer_cost,
+                lam=primary_r.lam,
+                alpha=primary_r.alpha,
                 hp_grid=hp_grid,
+                locked_taus=locked_taus,
+                tau_tuning=tau_tuning,
+                primary_fusion=primary_fusion,
+                fusion_modes=fusion_modes,
                 latency_cal=latency_cal,
                 train_stats=train_stats,
             )
@@ -251,14 +321,14 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             protocol["seeds"][str(seed)] = locked
             save_json(out / "protocol.json", protocol)
 
-            eval_id = routers.offline(examples_id[examples_id.split.eq("eval")])
-            sens_df = rq1_sensitivity(cal_offline, eval_id, cfg, routers, costs, seed)
-            write_table(sens_df, parts / f"sensitivity-{seed}.csv")
-            rq2_curve_df = rq2_deferral_curve(cal_offline, eval_id, cfg, routers, costs, seed)
-            write_table(rq2_curve_df, parts / f"rq2-curve-{seed}.csv")
+            eval_id = offline_all_modes(examples_id[examples_id.split.eq("eval")], routers_by_mode, primary_fusion)
+            if include_legacy_policies:
+                legacy_mode = "mean" if "mean" in routers_by_mode else primary_fusion
+                sens_df = rq1_sensitivity(cal_offline, eval_id, cfg, routers_by_mode[legacy_mode], costs, seed)
+                write_table(sens_df, parts / f"sensitivity-{seed}.csv")
 
-            measure(seed, CONDITIONS, eval_id, online, rules, routers, costs)
-            if oracle["oracle_accuracy_gain_pp"] < 1.0:
+            measure(seed, CONDITIONS, eval_id, online, rules, routers_by_mode, costs)
+            if early_stop_oracle and oracle is not None and oracle["oracle_accuracy_gain_pp"] < 1.0:
                 status = f"Pilot dừng mở rộng ở seed {seed}. Oracle trên dev_cal có dư địa dưới 1 điểm %."
                 break
             duration = time.monotonic() - seed_start
@@ -272,12 +342,29 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             if prepared is not None:
                 # Ensure secondary GPU finishes before online timing without consuming payload yet.
                 wait([prepared])
-            ood = examples(table, cache, OOD)
-            measure(seed, OOD, routers.offline(ood[ood.split.eq("eval")]), online, rules, routers, costs)
+            ood = examples(
+                table, cache, OOD,
+                fusion_modes=fusion_modes, locked_taus=locked_taus, primary_fusion=primary_fusion,
+            )
+            eval_ood = offline_all_modes(ood[ood.split.eq("eval")], routers_by_mode, primary_fusion)
+            measure(seed, OOD, eval_ood, online, rules, routers_by_mode, costs)
+
+            rq2_curve_df = fusion_deferral_curve(
+                cal_offline,
+                pd.concat([eval_id, eval_ood], ignore_index=True),
+                cfg,
+                routers_by_mode,
+                costs,
+                seed,
+                fusion_modes,
+                locked_taus,
+            )
+            write_table(rq2_curve_df, parts / f"rq2-curve-{seed}.csv")
+
             if cfg["optional_throughput"] and i == len(seeds) - 1 and time.monotonic() + duration / 4 < deadline:
                 rows = list(table[table.split.eq("eval")].itertuples())
-                target_rule = next(r for r in rules if r.name == "gate_rq2")
-                rate = online.throughput(rows, CONDITIONS["clean_clean"], target_rule, routers)
+                target_rule = next((r for r in rules if r.name == f"confidence__{primary_fusion}"), rules[0])
+                rate = online.throughput(rows, CONDITIONS["clean_clean"], target_rule, routers_by_mode)
                 write_table(pd.DataFrame([dict(seed=seed, batch_size=32, condition="clean_clean",
                                                policy=target_rule.name, tracks_per_s=rate)]), out / "throughput.csv")
             if i + 1 < len(seeds) and not next_fits:

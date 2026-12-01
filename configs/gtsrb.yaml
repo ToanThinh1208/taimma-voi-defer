@@ -9,6 +9,12 @@ crop: full_frame
 normalize_mean: [0.485, 0.456, 0.406]
 normalize_std: [0.229, 0.224, 0.225]
 fusion: mean_logits
+fusion_modes: [mean, max_conf, conf_weighted, entropy_weighted]
+primary_fusion: entropy_weighted
+tau_grid: [0.5, 1.0, 2.0, 4.0, 8.0]
+tau_tune_scope: always_both
+early_stop_oracle: false
+include_legacy_policies: false
 corruption_version: pil-v2
 gaussian_radius: 1.6
 motion_width: 5

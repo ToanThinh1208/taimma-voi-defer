@@ -12,7 +12,7 @@ PAIR = re.compile(r"(\d+)_(\d+)_(\d+)\.(png|ppm|jpg|jpeg)", re.I)
 COLUMNS = ["class_id", "track_id", "frame0", "frame15", "log_roi_area", "split"]
 CONDITIONS = {"clean_clean": ("clean", "clean"), "blur_clean": ("gaussian", "clean"),
               "clean_blur": ("clean", "gaussian"), "blur_blur": ("gaussian", "gaussian")}
-OOD = {"motion_clean": ("motion", "clean")}
+OOD = {"motion_clean": ("motion", "clean"), "clean_motion": ("clean", "motion")}
 ROI_COLS = ["Roi.X1", "Roi.Y1", "Roi.X2", "Roi.Y2"]
 
 

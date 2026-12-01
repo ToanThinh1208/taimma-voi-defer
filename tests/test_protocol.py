@@ -19,8 +19,9 @@ import yaml
 
 from voi.backbone import train_transform
 from voi.benchmark import Online, TrackPaths, evaluate, profile
-from voi.data import manifest, quality, read_image
-from voi.policies import Rule, budget_rule, calibrate, oracle_under_cost_budget
+from voi.data import CONDITIONS, manifest, quality, read_image
+from voi.fusion import FUSION_MODES, fuse_logits, fuse_logits_np, tune_fusion_tau
+from voi.policies import Rule, budget_rule, calibrate, offline_outcomes, oracle_under_cost_budget
 from voi.report import _ci_verdict, holm_bonferroni, paired, reports
 from voi.routers import (
     CHEAP, PAID, Routers, _fit_mlp_u, _interact_xq_features, _poly2_features,
@@ -316,6 +317,12 @@ class ProtocolTest(unittest.TestCase):
                 "normalize_mean": [0.485, 0.456, 0.406],
                 "normalize_std": [0.229, 0.224, 0.225],
                 "fusion": "mean_logits",
+                "fusion_modes": ["mean", "max_conf", "conf_weighted", "entropy_weighted"],
+                "primary_fusion": "entropy_weighted",
+                "tau_grid": [0.5, 1.0, 2.0, 4.0],
+                "tau_tune_scope": "always_both",
+                "early_stop_oracle": False,
+                "include_legacy_policies": False,
                 "corruption_version": "pil-v2",
                 "gaussian_radius": 1.6,
                 "motion_width": 5,
@@ -348,19 +355,26 @@ class ProtocolTest(unittest.TestCase):
             run(data=root, out=out, config=cfg_path, device="cpu")
             for fname in (
                 "manifest.csv", "protocol.json", "provenance.json", "cost_profile.csv",
-                "track_results.parquet", "rq1.csv", "rq1_sensitivity.csv", "rq2.csv",
-                "rq2_sensitivity.csv", "accuracy_latency.png", "summary.md",
+                "track_results.parquet", "fusion_ablation.csv", "rq2.csv",
+                "rq2_sensitivity.csv", "accuracy_latency.png", "pareto_fusion.png", "summary.md",
             ):
                 self.assertTrue((out / fname).is_file(), f"Missing output: {fname}")
             proto = json.loads((out / "protocol.json").read_text(encoding="utf-8"))
             self.assertIn("17", proto["seeds"])
             self.assertIn("latency_cal", proto["seeds"]["17"])
+            self.assertIn("locked_taus", proto["seeds"]["17"])
+            self.assertIn("tau_tuning", proto["seeds"]["17"])
 
-            # Verify frame15 single-frame cost, CPU gpu_hours == 0, and exact resume idempotency.
+            # Verify ID + symmetric OOD conditions, frame15 single-frame cost, CPU gpu_hours == 0, and resume idempotency.
             tracks = pd.read_parquet(out / "track_results.parquet")
+            self.assertTrue(
+                {"clean_clean", "blur_clean", "clean_blur", "blur_blur", "motion_clean", "clean_motion"}
+                .issubset(set(tracks.condition))
+            )
             f15 = tracks[tracks.policy.eq("frame15")]
             self.assertTrue(np.allclose(f15["cost_ms_est"].to_numpy(), 0.0))
             rq2 = pd.read_csv(out / "rq2.csv")
+            self.assertTrue({"id_pooled", "ood_pooled"}.issubset(set(rq2.condition)))
             self.assertTrue(np.allclose(rq2["gpu_hours"].to_numpy(), 0.0))
             run(data=root, out=out, config=cfg_path, device="cpu")
             self.assertTrue((out / "cache/17/latency_cal.json").is_file())
@@ -541,6 +555,154 @@ class ProtocolTest(unittest.TestCase):
         self.assertNotIn(RandomHorizontalFlip, types)
         out = aug(Image.new("RGB", (32, 32), (120, 80, 40)))
         self.assertEqual(tuple(out.shape), (3, 32, 32))
+
+    def test_fuse_logits_modes_and_asymmetric_behavior(self):
+        # Asymmetric pair: frame0 is blurry/flat favoring wrong class 1; frame15 is sharp favoring class 0.
+        z0 = torch.tensor([[1.0, 2.2, 1.0, 1.0]], dtype=torch.float32)
+        z15 = torch.tensor([[6.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+
+        self.assertEqual(int(fuse_logits(z0, z15, mode="mean").argmax(dim=-1).item()), 0)
+        # Stronger wrong-class peak in blurry frame0 pulls mean fusion off when z15 is moderately confident.
+        z0_pull = torch.tensor([[0.0, 4.0, 3.8, 3.8]], dtype=torch.float32)
+        z15_sharp = torch.tensor([[3.8, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        self.assertEqual(int(fuse_logits(z0_pull, z15_sharp, mode="mean").argmax(dim=-1).item()), 1)
+        for mode in ("max_conf", "conf_weighted", "entropy_weighted"):
+            fused_t = fuse_logits(z0_pull, z15_sharp, mode=mode, tau=2.0)
+            fused_np = fuse_logits_np(z0_pull.numpy(), z15_sharp.numpy(), mode=mode, tau=2.0)
+            self.assertEqual(int(fused_t.argmax(dim=-1).item()), 0)
+            self.assertTrue(np.allclose(fused_t.numpy(), fused_np, atol=1e-7))
+
+        with self.assertRaises(ValueError):
+            fuse_logits(z0, z15, mode="unknown_mode")
+
+    def test_tune_fusion_tau_no_eval_leakage(self):
+        rng = np.random.default_rng(31)
+        rows = []
+        for idx, split in enumerate(["dev_cal"] * 6 + ["eval"] * 6):
+            rows.append({"track_id": f"t_{idx:02d}", "class_id": idx % 4, "split": split})
+        table = pd.DataFrame(rows)
+
+        n = len(table)
+        l0_clean = rng.normal(scale=0.5, size=(n, 4)).astype(np.float32)
+        l15_clean = rng.normal(scale=0.5, size=(n, 4)).astype(np.float32)
+        for i, cls in enumerate(table.class_id):
+            l15_clean[i, cls] += 3.0
+        l0_blur = rng.normal(scale=0.3, size=(n, 4)).astype(np.float32)
+        l15_blur = rng.normal(scale=0.3, size=(n, 4)).astype(np.float32)
+        q_dummy = np.zeros((n, 3), dtype=np.float64)
+
+        cache_a = {
+            (0, "clean"): (l0_clean.copy(), q_dummy),
+            (15, "clean"): (l15_clean.copy(), q_dummy),
+            (0, "gaussian"): (l0_blur.copy(), q_dummy),
+            (15, "gaussian"): (l15_blur.copy(), q_dummy),
+        }
+        taus_a, recs_a = tune_fusion_tau(table, cache_a, CONDITIONS, [0.5, 2.0, 8.0], defer_budget=0.25)
+
+        # Mutate eval slice aggressively and confirm locked taus and tuning records are identical.
+        cache_b = {k: (v[0].copy(), v[1]) for k, v in cache_a.items()}
+        eval_mask = table.split.eq("eval").to_numpy()
+        for k in cache_b:
+            cache_b[k][0][eval_mask] = -100.0
+        taus_b, recs_b = tune_fusion_tau(table, cache_b, CONDITIONS, [0.5, 2.0, 8.0], defer_budget=0.25)
+
+        self.assertEqual(taus_a, taus_b)
+        self.assertEqual(recs_a, recs_b)
+        self.assertIn(taus_a["entropy_weighted"], [0.5, 2.0, 8.0])
+        self.assertIn(taus_a["conf_weighted"], [0.5, 2.0, 8.0])
+
+    def test_margin_and_budget_matched_zero_cost_rules(self):
+        df = pd.DataFrame({
+            "track_id": ["t0", "t1", "t2", "t3"],
+            "condition": ["blur_clean"] * 4,
+            "class_id": [0, 1, 2, 3],
+            "p0": [0, 0, 2, 0],
+            "p15": [0, 1, 2, 3],
+            "pf_entropy_weighted": [0, 1, 2, 3],
+            "max_prob": [0.8, 0.6, 0.5, 0.4],
+            "margin": [0.6, 0.1, 0.3, 0.05],
+            "norm_entropy": [0.2, 0.5, 0.4, 0.8],
+            "log_roi_area": [4.0, 5.0, 4.5, 6.0],
+            "g0_entropy_weighted": [0.1, 0.9, 0.3, 0.8],
+            "g1_roi_entropy_weighted": [0.2, 0.95, 0.1, 0.85],
+        })
+        ids = df.track_id.to_numpy()
+        r_margin = budget_rule("margin__ew", -df.margin.to_numpy(), ids, 2, family="defer1",
+                               router="margin", fusion_mode="entropy_weighted", fusion_tau=2.0)
+        r_g0 = budget_rule("ridge_basic__ew", df.g0_entropy_weighted.to_numpy(), ids, 2, family="defer1",
+                           router="ridge_basic", fusion_mode="entropy_weighted", fusion_tau=2.0, use_budget_cutoff=True)
+        r_roi = budget_rule("g0_roi__ew", df.g1_roi_entropy_weighted.to_numpy(), ids, 2, family="defer1",
+                            router="g0_roi", fusion_mode="entropy_weighted", fusion_tau=2.0, use_budget_cutoff=True)
+
+        routers = Routers(
+            g0=Constant(0.0), g1=None, g1_roi=Constant(0.0), mlp_u=Constant(0.0),
+            gate=None, defer_cost=0.5, lam=0.001, alpha=1.0,
+        )
+        # Override g0/g1_roi predictors to match row values during single-track Rule.defer calls.
+        class Lookup:
+            def __init__(self, values):
+                self.values = list(values)
+                self.idx = 0
+
+            def predict(self, _x):
+                v = self.values[self.idx]
+                self.idx += 1
+                return np.array([v], dtype=float)
+
+        for rule, col in [(r_margin, None), (r_g0, "g0_entropy_weighted"), (r_roi, "g1_roi_entropy_weighted")]:
+            buy_off, def_off, _ = offline_outcomes(rule, df, routers)
+            self.assertFalse(buy_off.any())
+            self.assertEqual(int(def_off.sum()), 2)
+            r_sim = Routers(
+                g0=Lookup(df.g0_entropy_weighted) if col == "g0_entropy_weighted" else Constant(0.0),
+                g1=None,
+                g1_roi=Lookup(df.g1_roi_entropy_weighted) if col == "g1_roi_entropy_weighted" else Constant(0.0),
+                mlp_u=Constant(0.0), gate=None, defer_cost=0.5, lam=0.001, alpha=1.0,
+            )
+            for idx, row in enumerate(df.itertuples()):
+                x = np.array([[row.max_prob, row.margin, row.norm_entropy]], dtype=np.float64)
+                self.assertFalse(rule.buy(x, row.track_id, r_sim, row.condition))
+                self.assertEqual(rule.defer(x, None, row.log_roi_area, row.track_id, r_sim, False, row.condition),
+                                 bool(def_off[idx]))
+
+    def test_online_track_fusion_modes_parity(self):
+        cfg = dict(image_size=16, normalize_mean=[0] * 3, normalize_std=[1] * 3,
+                   local_contrast_window=3, ridge_alpha=1.0, profile_tracks=2, online_warmup=1)
+        # Output 4 logits using a fixed linear projection over pooled RGB channels.
+        conv = torch.nn.Conv2d(3, 4, kernel_size=1, bias=False)
+        with torch.no_grad():
+            conv.weight.zero_()
+            conv.weight[0, 0, 0, 0] = 1.0
+            conv.weight[1, 1, 0, 0] = 1.0
+            conv.weight[2, 2, 0, 0] = 1.0
+            conv.weight[3, 0, 0, 0] = 0.5
+        model = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), conv, torch.nn.Flatten()).eval()
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            Image.new("RGB", (16, 16), (60, 80, 70)).save(path / "f0.png")
+            Image.new("RGB", (16, 16), (255, 0, 0)).save(path / "f15.png")
+            online = Online(path, model, torch.device("cpu"), cfg)
+
+            with torch.inference_mode():
+                z0 = online.infer([online.read("f0.png", "clean")])[0]
+                z15 = online.infer([online.read("f15.png", "clean")])[0]
+
+            # Never reads frame15 when frame0 does not defer.
+            p_no_defer = TrackPaths("a", "f0.png", "must-not-read.png", 4.0, "clean_clean")
+            with patch.object(online, "read", wraps=online.read) as read_spy:
+                res0 = online.track(p_no_defer, ("clean", "clean"), Rule("frame0", family="fixed", router="frame0"), None)
+            self.assertEqual((read_spy.call_count, res0["n_read15"], res0["prediction"]), (1, 0, int(z0.argmax())))
+
+            p_defer = TrackPaths("a", "f0.png", "f15.png", 4.0, "clean_clean")
+            for mode in FUSION_MODES:
+                rule = Rule(f"always_both__{mode}", family="fixed", router="always_both",
+                            fusion_mode=mode, fusion_tau=2.0)
+                res = online.track(p_defer, ("clean", "clean"), rule, None)
+                expected = int(fuse_logits_np(z0, z15, mode=mode, tau=2.0).argmax())
+                self.assertEqual(res["prediction"], expected)
+                self.assertEqual(res["n_read15"], 1)
+                self.assertEqual(res["n_quality"], 0)
 
 
 if __name__ == "__main__":

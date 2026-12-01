@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 import torch
 
+from .routers import resolve_routers
+
 source = Path(__file__).resolve().parents[2] / "third_party/window_early_exit/cascade_utils.py"
 spec = importlib.util.spec_from_file_location("voi_upstream_cascade", source)
 upstream = importlib.util.module_from_spec(spec)
@@ -32,32 +34,44 @@ class Rule:
     defer_cutoff: float | None = None
     seed: int = 0
     tag: str = ""
+    fusion_mode: str = "mean"
+    fusion_tau: float = 2.0
+    router: str = ""
+    use_budget_cutoff: bool = False
+
+    def base_router(self):
+        return self.router or self.name
 
     def uses_frame15_only(self):
-        return self.name == "frame15"
+        return self.base_router() == "frame15"
 
     def buy(self, x, track, routers, condition=""):
-        if self.family in ("fixed", "defer1") or self.name in ("ridge_basic", "g0_roi"):
+        base = self.base_router()
+        if self.family in ("fixed", "defer1") or base in (
+            "frame0", "frame15", "always_both", "confidence", "entropy",
+            "margin", "ridge_basic", "g0_roi", "mlp_u", "random_defer",
+        ):
             return False
-        if self.name == "always_acquire":
+        if base == "always_acquire":
             return True
         if not self.enabled:
             return False
-        if self.name in ("gate", "gate_no_qcost", "gate_rq2"):
-            score = float(routers.gate.predict(x)[0])
+        r_obj = resolve_routers(routers, self.fusion_mode)
+        if base in ("gate", "gate_no_qcost", "gate_rq2"):
+            score = float(r_obj.gate.predict(x)[0])
             chosen = score >= self.cutoff
             return bool(chosen and (score != self.cutoff or track <= self.tie_id))
-        if self.name == "random_acquire":
+        if base == "random_acquire":
             score = hash_score(self.seed, condition, track, self.tag)
             chosen = score >= self.cutoff
             return bool(chosen and (score != self.cutoff or track <= self.tie_id))
-        if self.name in ("single", "window"):
+        if base in ("single", "window"):
             confidence = float(x[0, 0])
-            score = -confidence if self.name == "single" else -abs(confidence - self.center)
-            value = confidence if self.name == "single" else abs(confidence - self.center)
+            score = -confidence if base == "single" else -abs(confidence - self.center)
+            value = confidence if base == "single" else abs(confidence - self.center)
             t = torch.tensor([value], dtype=torch.float64)
             args = ({"confidence": t}, torch.zeros_like(t), torch.ones_like(t))
-            if self.name == "single":
+            if base == "single":
                 chosen = STRATEGIES["single_threshold_strategy"](*args, threshold=-self.cutoff).item()
             else:
                 chosen = STRATEGIES["window_threshold_strategy"](*args, window=[0, -self.cutoff]).item()
@@ -65,11 +79,12 @@ class Rule:
         raise ValueError(f"Unknown buy policy: {self.name}")
 
     def defer(self, x, q, log_roi_area, track, routers, bought, condition=""):
-        if self.name == "frame0":
+        base = self.base_router()
+        if base == "frame0":
             return False
-        if self.name in ("frame15", "always_both"):
+        if base in ("frame15", "always_both"):
             return True
-        if self.name == "confidence":
+        if base == "confidence":
             if not self.enabled:
                 return False
             confidence = float(x[0, 0])
@@ -78,37 +93,53 @@ class Rule:
             args = ({"confidence": t}, torch.zeros_like(t), torch.ones_like(t))
             chosen = STRATEGIES["single_threshold_strategy"](*args, threshold=-self.cutoff).item()
             return bool(chosen and (score != self.cutoff or track <= self.tie_id))
-        if self.name == "entropy":
+        if base == "entropy":
             if not self.enabled:
                 return False
             score = float(x[0, 2])
             return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
-        if self.name == "mlp_u":
+        if base == "margin":
             if not self.enabled:
                 return False
-            score = float(routers.mlp_u.predict(x)[0])
+            score = -float(x[0, 1])
             return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
-        if self.name == "random_defer":
+        r_obj = resolve_routers(routers, self.fusion_mode)
+        if base == "mlp_u":
+            if not self.enabled:
+                return False
+            score = float(r_obj.mlp_u.predict(x)[0])
+            return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
+        if base == "random_defer":
             if not self.enabled:
                 return False
             score = hash_score(self.seed, condition, track, self.tag)
             return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
-        if self.name == "g0_roi":
-            thr = routers.defer_cost if self.defer_cutoff is None else self.defer_cutoff
+        if base == "g0_roi":
             features = np.column_stack((x, np.array([[float(log_roi_area)]], dtype=np.float64)))
-            return bool(float(routers.g1_roi.predict(features)[0]) > thr)
-        if self.name == "ridge_basic" or self.family == "acquire2":
-            thr = routers.defer_cost if self.defer_cutoff is None else self.defer_cutoff
+            val = float(r_obj.g1_roi.predict(features)[0])
+            if self.use_budget_cutoff:
+                if not self.enabled:
+                    return False
+                return bool(val > self.cutoff or (val == self.cutoff and track <= self.tie_id))
+            thr = r_obj.defer_cost if self.defer_cutoff is None else self.defer_cutoff
+            return bool(val > thr)
+        if base == "ridge_basic" or self.family == "acquire2":
             if bought:
-                val = float(routers.g1.predict(np.column_stack((x, q[None, :])))[0])
+                val = float(r_obj.g1.predict(np.column_stack((x, q[None, :])))[0])
             else:
-                val = float(routers.g0.predict(x)[0])
+                val = float(r_obj.g0.predict(x)[0])
+            if self.use_budget_cutoff and base == "ridge_basic":
+                if not self.enabled:
+                    return False
+                return bool(val > self.cutoff or (val == self.cutoff and track <= self.tie_id))
+            thr = r_obj.defer_cost if self.defer_cutoff is None else self.defer_cutoff
             return bool(val > thr)
         raise ValueError(f"Unknown defer policy: {self.name}")
 
 
 def budget_rule(name, scores, ids, k, center=0.0, floor=-np.inf, family="acquire2",
-                defer_cutoff=None, seed=0, tag=""):
+                defer_cutoff=None, seed=0, tag="", fusion_mode="mean",
+                fusion_tau=2.0, router="", use_budget_cutoff=False):
     # A track can occur under several corruptions. Keep equal (score, track)
     # blocks together, so deploying the scalar rule cannot overspend on dev_cal.
     order = sorted(zip(scores, ids), key=lambda a: (-a[0], a[1]))
@@ -116,10 +147,18 @@ def budget_rule(name, scores, ids, k, center=0.0, floor=-np.inf, family="acquire
     while 0 < count < len(order) and order[count - 1] == order[count]:
         count -= 1
     if count == 0:
-        return Rule(name=name, family=family, enabled=False, defer_cutoff=defer_cutoff, seed=seed, tag=tag)
+        return Rule(
+            name=name, family=family, enabled=False, defer_cutoff=defer_cutoff,
+            seed=seed, tag=tag, fusion_mode=fusion_mode, fusion_tau=float(fusion_tau),
+            router=router, use_budget_cutoff=use_budget_cutoff,
+        )
     cutoff, tie = order[count - 1]
-    return Rule(name=name, family=family, cutoff=float(cutoff), tie_id=str(tie),
-                center=float(center), enabled=True, defer_cutoff=defer_cutoff, seed=seed, tag=tag)
+    return Rule(
+        name=name, family=family, cutoff=float(cutoff), tie_id=str(tie),
+        center=float(center), enabled=True, defer_cutoff=defer_cutoff,
+        seed=seed, tag=tag, fusion_mode=fusion_mode, fusion_tau=float(fusion_tau),
+        router=router, use_budget_cutoff=use_budget_cutoff,
+    )
 
 
 def selected(rule, scores, ids):
@@ -128,52 +167,69 @@ def selected(rule, scores, ids):
 
 def offline_outcomes(rule, df, routers, seed=0):
     """Vectorized offline simulation matching Rule.buy() and Rule.defer() on df."""
+    base = rule.base_router()
+    r_obj = resolve_routers(routers, rule.fusion_mode)
     ids = df.track_id.to_numpy()
     conf = df.max_prob.to_numpy()
     n = len(df)
-    if rule.family in ("fixed", "defer1") or rule.name in ("ridge_basic", "g0_roi"):
+    if rule.family in ("fixed", "defer1") or base in (
+        "frame0", "frame15", "always_both", "confidence", "entropy",
+        "margin", "ridge_basic", "g0_roi", "mlp_u", "random_defer",
+    ):
         buy = np.zeros(n, dtype=bool)
-    elif rule.name == "always_acquire":
+    elif base == "always_acquire":
         buy = np.ones(n, dtype=bool)
-    elif rule.name in ("gate", "gate_no_qcost", "gate_rq2"):
+    elif base in ("gate", "gate_no_qcost", "gate_rq2"):
         buy = selected(rule, df.gate.to_numpy(), ids)
-    elif rule.name == "single":
+    elif base == "single":
         buy = selected(rule, -conf, ids)
-    elif rule.name == "window":
+    elif base == "window":
         buy = selected(rule, -np.abs(conf - rule.center), ids)
-    elif rule.name == "random_acquire":
+    elif base == "random_acquire":
         scores = np.array([hash_score(rule.seed, c, t, rule.tag)
                            for c, t in zip(df.condition, df.track_id)], dtype=np.float64)
         buy = selected(rule, scores, ids)
     else:
         raise ValueError(f"Unknown buy policy: {rule.name}")
 
-    thr = routers.defer_cost if rule.defer_cutoff is None else rule.defer_cutoff
-    if rule.name == "frame0":
+    pf_col = f"pf_{rule.fusion_mode}" if f"pf_{rule.fusion_mode}" in df.columns else "pf"
+    g0_col = f"g0_{rule.fusion_mode}" if f"g0_{rule.fusion_mode}" in df.columns else "g0"
+    g1_roi_col = f"g1_roi_{rule.fusion_mode}" if f"g1_roi_{rule.fusion_mode}" in df.columns else "g1_roi"
+    mlp_col = f"mlp_u_{rule.fusion_mode}" if f"mlp_u_{rule.fusion_mode}" in df.columns else "mlp_u"
+
+    thr = (0.0 if r_obj is None else r_obj.defer_cost) if rule.defer_cutoff is None else rule.defer_cutoff
+    if base == "frame0":
         defer = np.zeros(n, dtype=bool)
-    elif rule.name in ("frame15", "always_both"):
+    elif base in ("frame15", "always_both"):
         defer = np.ones(n, dtype=bool)
-    elif rule.name == "confidence":
+    elif base == "confidence":
         defer = selected(rule, -conf, ids)
-    elif rule.name == "entropy":
+    elif base == "entropy":
         defer = selected(rule, df.norm_entropy.to_numpy(), ids)
-    elif rule.name == "mlp_u":
-        defer = selected(rule, df.mlp_u.to_numpy(), ids)
-    elif rule.name == "random_defer":
+    elif base == "margin":
+        defer = selected(rule, -df.margin.to_numpy(), ids)
+    elif base == "mlp_u":
+        defer = selected(rule, df[mlp_col].to_numpy(), ids)
+    elif base == "random_defer":
         scores = np.array([hash_score(rule.seed, c, t, rule.tag)
                            for c, t in zip(df.condition, df.track_id)], dtype=np.float64)
         defer = selected(rule, scores, ids)
-    elif rule.name == "g0_roi":
-        defer = df.g1_roi.to_numpy() > thr
-    elif rule.name == "ridge_basic" or rule.family == "acquire2":
-        defer = np.where(buy, df.g1.to_numpy(), df.g0.to_numpy()) > thr
+    elif base == "g0_roi":
+        scores = df[g1_roi_col].to_numpy()
+        defer = selected(rule, scores, ids) if rule.use_budget_cutoff else (scores > thr)
+    elif base == "ridge_basic" or rule.family == "acquire2":
+        if rule.use_budget_cutoff and base == "ridge_basic":
+            defer = selected(rule, df[g0_col].to_numpy(), ids)
+        else:
+            scores = np.where(buy, df.g1.to_numpy(), df[g0_col].to_numpy())
+            defer = scores > thr
     else:
         raise ValueError(f"Unknown defer policy: {rule.name}")
 
     if rule.uses_frame15_only():
         pred = df.p15.to_numpy()
     else:
-        pred = np.where(defer, df.pf.to_numpy(), df.p0.to_numpy())
+        pred = np.where(defer, df[pf_col].to_numpy(), df.p0.to_numpy())
     return buy, defer, pred
 
 
@@ -393,6 +449,196 @@ def calibrate(dev_cal, cfg, routers, costs_ms, seed):
     oracle["conf_extra_ms"] = conf_extra_ms
     oracle["rq2_used_defer_fallback"] = bool(used_fallback)
     return rules, oracle
+
+
+def calibrate_direction2(dev_cal, cfg, routers_by_mode, costs_ms, seed, fusion_modes, locked_taus, primary_fusion):
+    """Calibrate Direction-2 zero-cost deferral routers and fusion ablations on dev_cal."""
+    ids = dev_cal.track_id.to_numpy()
+    conf = dev_cal.max_prob.to_numpy()
+    k_def = min(len(dev_cal), max(1, int(round(len(dev_cal) * cfg["defer_budget"])))) if len(dev_cal) else 0
+
+    rules = [
+        Rule("frame0", family="fixed", router="frame0"),
+        Rule("frame15", family="fixed", router="frame15"),
+    ]
+    for mode in fusion_modes:
+        rules.append(Rule(
+            f"always_both__{mode}",
+            family="fixed",
+            router="always_both",
+            fusion_mode=mode,
+            fusion_tau=float(locked_taus[mode]),
+        ))
+    for mode in fusion_modes:
+        rules.append(budget_rule(
+            f"confidence__{mode}",
+            -conf,
+            ids,
+            k_def,
+            family="defer1",
+            router="confidence",
+            fusion_mode=mode,
+            fusion_tau=float(locked_taus[mode]),
+        ))
+
+    p_tau = float(locked_taus[primary_fusion])
+    g0_col = f"g0_{primary_fusion}" if f"g0_{primary_fusion}" in dev_cal.columns else "g0"
+    g1_roi_col = f"g1_roi_{primary_fusion}" if f"g1_roi_{primary_fusion}" in dev_cal.columns else "g1_roi"
+    mlp_col = f"mlp_u_{primary_fusion}" if f"mlp_u_{primary_fusion}" in dev_cal.columns else "mlp_u"
+
+    rules.extend([
+        budget_rule(
+            f"entropy__{primary_fusion}",
+            dev_cal.norm_entropy.to_numpy(),
+            ids,
+            k_def,
+            family="defer1",
+            router="entropy",
+            fusion_mode=primary_fusion,
+            fusion_tau=p_tau,
+        ),
+        budget_rule(
+            f"margin__{primary_fusion}",
+            -dev_cal.margin.to_numpy(),
+            ids,
+            k_def,
+            family="defer1",
+            router="margin",
+            fusion_mode=primary_fusion,
+            fusion_tau=p_tau,
+        ),
+        budget_rule(
+            f"ridge_basic__{primary_fusion}",
+            dev_cal[g0_col].to_numpy(),
+            ids,
+            k_def,
+            family="defer1",
+            router="ridge_basic",
+            fusion_mode=primary_fusion,
+            fusion_tau=p_tau,
+            use_budget_cutoff=True,
+        ),
+        budget_rule(
+            f"g0_roi__{primary_fusion}",
+            dev_cal[g1_roi_col].to_numpy(),
+            ids,
+            k_def,
+            family="defer1",
+            router="g0_roi",
+            fusion_mode=primary_fusion,
+            fusion_tau=p_tau,
+            use_budget_cutoff=True,
+        ),
+        budget_rule(
+            f"mlp_u__{primary_fusion}",
+            dev_cal[mlp_col].to_numpy(),
+            ids,
+            k_def,
+            family="defer1",
+            router="mlp_u",
+            fusion_mode=primary_fusion,
+            fusion_tau=p_tau,
+        ),
+    ])
+    if primary_fusion != "mean" and "mean" in fusion_modes:
+        g1_roi_mean_col = "g1_roi_mean" if "g1_roi_mean" in dev_cal.columns else "g1_roi"
+        rules.append(budget_rule(
+            "g0_roi__mean",
+            dev_cal[g1_roi_mean_col].to_numpy(),
+            ids,
+            k_def,
+            family="defer1",
+            router="g0_roi",
+            fusion_mode="mean",
+            fusion_tau=float(locked_taus["mean"]),
+            use_budget_cutoff=True,
+        ))
+    return rules
+
+
+def fusion_deferral_curve(dev_cal, eval_df, cfg, routers_by_mode, costs_ms, seed, fusion_modes, locked_taus):
+    """Cache-based Direction-2 deferral curve across budgets, zero-cost routers, and fusion modes."""
+    from .data import CONDITIONS, OOD
+
+    ids_cal = dev_cal.track_id.to_numpy()
+    conf_cal = dev_cal.max_prob.to_numpy()
+    ent_cal = dev_cal.norm_entropy.to_numpy()
+    margin_cal = -dev_cal.margin.to_numpy()
+    rand_def_cal = np.array([hash_score(seed, c, t, "defer")
+                             for c, t in zip(dev_cal.condition, dev_cal.track_id)], dtype=np.float64)
+
+    id_conds = set(CONDITIONS.keys())
+    ood_conds = set(OOD.keys())
+    eval_blocks = [(str(c), b) for c, b in eval_df.groupby("condition")]
+    id_only = eval_df[eval_df.condition.isin(id_conds)]
+    if id_only.condition.nunique() >= 2:
+        eval_blocks.append(("id_pooled", id_only))
+    ood_only = eval_df[eval_df.condition.isin(ood_conds)]
+    if ood_only.condition.nunique() >= 2:
+        eval_blocks.append(("ood_pooled", ood_only))
+
+    rows = []
+
+    def _eval_candidates(budget, candidates):
+        for cond, block in eval_blocks:
+            y = block.class_id.to_numpy()
+            for rule in candidates:
+                r_obj = resolve_routers(routers_by_mode, rule.fusion_mode)
+                buy, defer, pred = offline_outcomes(rule, block, r_obj, seed)
+                correct = pred == y
+                cost_ms = defer.astype(float) * float(costs_ms["defer"])
+                utility = correct.astype(float) - float(r_obj.lam) * cost_ms
+                rows.append({
+                    "seed": int(seed),
+                    "budget": float(budget),
+                    "condition": cond,
+                    "policy": rule.name,
+                    "router": rule.base_router(),
+                    "fusion_mode": rule.fusion_mode,
+                    "fusion_tau": float(rule.fusion_tau),
+                    "tracks": int(block.track_id.nunique()),
+                    "rows": int(len(block)),
+                    "acquisitions": int(buy.sum()),
+                    "defers": int(defer.sum()),
+                    "defer_rate": float(defer.mean()),
+                    "accuracy": float(correct.mean()),
+                    "est_extra_ms": float(cost_ms.mean()),
+                    "mean_utility": float(utility.mean()),
+                })
+
+    _eval_candidates(0.0, [Rule("frame0", family="fixed", router="frame0", fusion_mode="mean", fusion_tau=1.0)])
+    _eval_candidates(1.0, [
+        Rule(f"always_both__{m}", family="fixed", router="always_both", fusion_mode=m, fusion_tau=float(locked_taus[m]))
+        for m in fusion_modes
+    ])
+
+    for budget in cfg.get("sensitivity_budgets", [0.05, 0.10, 0.15, 0.25]):
+        k_def = min(len(dev_cal), max(1, int(round(len(dev_cal) * float(budget))))) if len(dev_cal) else 0
+        candidates = []
+        for mode in fusion_modes:
+            tau = float(locked_taus[mode])
+            g0_col = f"g0_{mode}" if f"g0_{mode}" in dev_cal.columns else "g0"
+            g1_roi_col = f"g1_roi_{mode}" if f"g1_roi_{mode}" in dev_cal.columns else "g1_roi"
+            mlp_col = f"mlp_u_{mode}" if f"mlp_u_{mode}" in dev_cal.columns else "mlp_u"
+            candidates.extend([
+                budget_rule(f"confidence__{mode}", -conf_cal, ids_cal, k_def, family="defer1",
+                            router="confidence", fusion_mode=mode, fusion_tau=tau),
+                budget_rule(f"entropy__{mode}", ent_cal, ids_cal, k_def, family="defer1",
+                            router="entropy", fusion_mode=mode, fusion_tau=tau),
+                budget_rule(f"margin__{mode}", margin_cal, ids_cal, k_def, family="defer1",
+                            router="margin", fusion_mode=mode, fusion_tau=tau),
+                budget_rule(f"ridge_basic__{mode}", dev_cal[g0_col].to_numpy(), ids_cal, k_def, family="defer1",
+                            router="ridge_basic", fusion_mode=mode, fusion_tau=tau, use_budget_cutoff=True),
+                budget_rule(f"g0_roi__{mode}", dev_cal[g1_roi_col].to_numpy(), ids_cal, k_def, family="defer1",
+                            router="g0_roi", fusion_mode=mode, fusion_tau=tau, use_budget_cutoff=True),
+                budget_rule(f"mlp_u__{mode}", dev_cal[mlp_col].to_numpy(), ids_cal, k_def, family="defer1",
+                            router="mlp_u", fusion_mode=mode, fusion_tau=tau),
+                budget_rule(f"random_defer__{mode}", rand_def_cal, ids_cal, k_def, family="defer1",
+                            seed=seed, tag="defer", router="random_defer", fusion_mode=mode, fusion_tau=tau),
+            ])
+        _eval_candidates(float(budget), candidates)
+
+    return pd.DataFrame(rows)
 
 
 def _defer_cutoff_for_budget(scores, k_def):

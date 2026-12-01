@@ -8,9 +8,20 @@ from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+from .fusion import fuse_logits_np
+
 CHEAP = ["max_prob", "margin", "norm_entropy"]
 PAID = ["log_roi_area", "laplacian_var", "local_contrast"]
 ROI_ONLY = ["log_roi_area"]
+
+
+def resolve_routers(routers, fusion_mode="mean"):
+    """Resolve either a single Routers instance or a per-mode mapping."""
+    if isinstance(routers, dict):
+        if fusion_mode in routers:
+            return routers[fusion_mode]
+        return next(iter(routers.values()))
+    return routers
 
 
 def cheap(logits):
@@ -23,17 +34,30 @@ def cheap(logits):
     return np.column_stack((top[:, 1], top[:, 1] - top[:, 0], norm_entropy))
 
 
-def examples(table, cache, conditions):
+def examples(table, cache, conditions, fusion_modes=None, locked_taus=None, primary_fusion="mean"):
+    modes = tuple(fusion_modes) if fusion_modes is not None else ("mean",)
+    if primary_fusion not in modes:
+        modes = (*modes, primary_fusion)
+    taus = locked_taus or {}
     blocks = []
     for condition, (m0, m15) in conditions.items():
         l0, q = cache[0, m0]
         l15, _ = cache[15, m15]
         b = table.copy()
         b["condition"] = condition
-        b["p0"], b["p15"], b["pf"] = l0.argmax(1), l15.argmax(1), (l0 + l15).argmax(1)
+        b["p0"] = l0.argmax(1)
+        b["p15"] = l15.argmax(1)
+        y = b.class_id.to_numpy()
+        p0_correct = (b["p0"].to_numpy() == y).astype(int)
+        for mode in modes:
+            zf = fuse_logits_np(l0, l15, mode=mode, tau=float(taus.get(mode, 2.0)))
+            pf_m = zf.argmax(1)
+            b[f"pf_{mode}"] = pf_m
+            b[f"gain_{mode}"] = (pf_m == y).astype(int) - p0_correct
+        b["pf"] = b[f"pf_{primary_fusion}"]
+        b["gain"] = b[f"gain_{primary_fusion}"]
         b[CHEAP] = cheap(l0)
         b[PAID] = q
-        b["gain"] = (b.pf == b.class_id).astype(int) - (b.p0 == b.class_id).astype(int)
         blocks.append(b)
     return pd.concat(blocks, ignore_index=True)
 
@@ -150,22 +174,97 @@ class Routers:
     lam: float
     alpha: float
 
-    def offline(self, table):
+    def offline(self, table, suffix=""):
         x = table[CHEAP].to_numpy()
         g0 = self.g0.predict(x)
-        g1 = self.g1.predict(table[CHEAP + PAID].to_numpy())
+        g1 = g0 if self.g1 is None else self.g1.predict(table[CHEAP + PAID].to_numpy())
         g1_roi = self.g1_roi.predict(table[CHEAP + ROI_ONLY].to_numpy())
+        mlp_u = self.mlp_u.predict(x)
+        gate = np.zeros(len(x), dtype=np.float64) if self.gate is None else self.gate.predict(x)
+        if suffix:
+            return table.assign(**{
+                f"g0_{suffix}": g0,
+                f"g1_roi_{suffix}": g1_roi,
+                f"mlp_u_{suffix}": mlp_u,
+            })
         d0 = g0 > self.defer_cost
         d1 = g1 > self.defer_cost
         d1_roi = g1_roi > self.defer_cost
         out = table.assign(
             g0=g0, g1=g1, g1_roi=g1_roi,
-            mlp_u=self.mlp_u.predict(x),
-            gate=self.gate.predict(x),
+            mlp_u=mlp_u,
+            gate=gate,
             d0=d0, d1=d1, d1_roi=d1_roi,
         )
         out["v"] = (d1.astype(int) - d0.astype(int)) * (out.gain - self.defer_cost)
         return out
+
+
+def offline_all_modes(table, routers_by_mode, primary_fusion):
+    """Attach primary router columns plus per-fusion-mode zero-cost router predictions."""
+    out = routers_by_mode[primary_fusion].offline(table)
+    for mode, r_obj in routers_by_mode.items():
+        out = r_obj.offline(out, suffix=mode)
+    return out
+
+
+def select_zero_cost_routers(dev_fit, dev_cal, cfg, seed, costs_ms, fusion_mode="mean"):
+    """Fit zero-cost routers (g0, g0_roi, mlp_u) for a fusion mode and tune alpha on dev_cal."""
+    gain_col = f"gain_{fusion_mode}" if f"gain_{fusion_mode}" in dev_fit.columns else "gain"
+    pf_col = f"pf_{fusion_mode}" if f"pf_{fusion_mode}" in dev_cal.columns else "pf"
+    lam = float(cfg["cost_per_ms"])
+    defer_cost = lam * float(costs_ms["defer"])
+    alphas = [float(v) for v in cfg.get("alpha_grid") or [cfg["ridge_alpha"]]]
+
+    x_fit = dev_fit[CHEAP].to_numpy()
+    x_roi_fit = dev_fit[CHEAP + ROI_ONLY].to_numpy()
+    y_fit = dev_fit[gain_col].to_numpy()
+
+    x_cal = dev_cal[CHEAP].to_numpy()
+    x_roi_cal = dev_cal[CHEAP + ROI_ONLY].to_numpy()
+    p0_cal = dev_cal.p0.to_numpy()
+    pf_cal = dev_cal[pf_col].to_numpy()
+    y_cal = dev_cal.class_id.to_numpy()
+    ids_cal = dev_cal.track_id.to_numpy()
+
+    k_def = min(len(dev_cal), max(1, int(round(len(dev_cal) * cfg.get("defer_budget", 0.10))))) if len(dev_cal) else 0
+    mlp_u = _fit_mlp_u(x_fit, y_fit, seed)
+
+    records = []
+    best_key = None
+    best_pair = None
+    best_alpha = alphas[0]
+    for alpha in alphas:
+        g0 = ridge(alpha).fit(x_fit, y_fit)
+        g1_roi = ridge(alpha).fit(x_roi_fit, y_fit)
+        defer_roi = _budget_mask(g1_roi.predict(x_roi_cal), ids_cal, k_def)
+        defer_g0 = _budget_mask(g0.predict(x_cal), ids_cal, k_def)
+        acc_roi = float(np.mean(np.where(defer_roi, pf_cal, p0_cal) == y_cal))
+        acc_g0 = float(np.mean(np.where(defer_g0, pf_cal, p0_cal) == y_cal))
+        records.append({
+            "fusion_mode": fusion_mode,
+            "alpha": float(alpha),
+            "acc_g0_roi": acc_roi,
+            "acc_g0": acc_g0,
+            "defers": int(defer_roi.sum()),
+        })
+        key = (-acc_roi, -acc_g0, alpha)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_pair = (g0, g1_roi)
+            best_alpha = float(alpha)
+
+    routers = Routers(
+        g0=best_pair[0],
+        g1=None,
+        g1_roi=best_pair[1],
+        mlp_u=mlp_u,
+        gate=None,
+        defer_cost=float(defer_cost),
+        lam=lam,
+        alpha=float(best_alpha),
+    )
+    return routers, records
 
 
 def fit(dev_fit, cfg, seed, defer_cost, lam=None, alpha=None, mlp_u=None):
