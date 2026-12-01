@@ -19,7 +19,7 @@ Môi trường kiểm thử CPU dùng Python 3.12, torch 2.5.1 và torchvision 0
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements-kaggle.txt
+python -m pip install -r requirements.txt
 PYTHONPATH=src python -m unittest discover -s tests -v
 PYTHONPATH=src python -m voi.run --data /duong/dan/gtsrb --out results --device cpu
 ```
