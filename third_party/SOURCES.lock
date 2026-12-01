@@ -1,0 +1,5 @@
+# URL | commit | path | license | use
+https://github.com/Guoxoug/window-early-exit | 35956d7a9fb630d0b31c91179d940d3915ffae0d | utils/cascade_utils.py, LICENSE | MIT | vendored unchanged in window_early_exit/
+https://github.com/pytorch/vision | 3ac97aa9120137381ed1060f37237e44485ac2aa | torchvision/models/resnet.py | BSD-3-Clause | ResNet18 API reference, installed binary version logged per run
+https://github.com/houbensebastian/GermanTrafficSignBenchmarks | f0f443544a7ae09d4e1c1b985709f991fbfc510b | GTSRB_Python_code/readTrafficSigns.py | no repository license identified | dataset convention reference only
+https://github.com/iancovert/dynamic-selection | e2b6f7403fdac4d217ac2ec5dea96acd60240b60 | notebooks/mnist-grouped.ipynb | MIT | grouped acquisition reference only

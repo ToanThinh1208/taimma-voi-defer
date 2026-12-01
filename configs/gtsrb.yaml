@@ -1,0 +1,27 @@
+seeds: [17, 29, 42]
+split_seed: 17
+dev_fraction: 0.20
+eval_fraction: 0.20
+image_size: 96
+crop: full_frame
+normalize_mean: [0.485, 0.456, 0.406]
+normalize_std: [0.229, 0.224, 0.225]
+fusion: mean_logits
+corruption_version: pil-v1
+gaussian_radius: 1.6
+motion_width: 5
+epochs: 5
+batch_size: 64
+learning_rate: 0.0003
+imagenet: true
+folds: 5
+ridge_alpha: 1.0
+acquire_budget: 0.25
+# Utility per millisecond, applied to paired microbenchmark estimates.
+cost_per_ms: 0.001
+bootstrap_samples: 2000
+profile_tracks: 32
+online_warmup: 5
+hours: 10
+report_reserve_hours: 1
+optional_throughput: true
