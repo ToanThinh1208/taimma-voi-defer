@@ -4,7 +4,7 @@
 
 - Đọc nhãn, đường dẫn và bounding box ROI (`Roi.X1`, `Roi.Y1`, `Roi.X2`, `Roi.Y2`) từ `Train.csv`. Tên ảnh chứa bộ ba class, track và frame. Mỗi track phải có đúng một Frame-0 và một Frame-15, với `Roi.X2 > Roi.X1` và `Roi.Y2 > Roi.Y1`. Lưu `log_roi_area` của Frame-0 vào `manifest.csv`.
 - Chia 4 tập tách biệt theo `(class_id, track_id)` trong từng lớp: `train` (~50%), `dev_fit` (15%), `dev_cal` (15%), `eval` (20%). Tất cả seed dùng cùng manifest. Khi truyền manifest cũ, giữ tập track, thứ tự và split của nó sau khi đối chiếu với CSV. Tập Test chính thức trên Kaggle chỉ có ảnh rời nên evaluation dùng `eval` tách từ `Train`.
-- Resize toàn ảnh về 64×64 theo mặc định, chuẩn hóa ImageNet, ResNet18 có 43 đầu ra. Fine-tune trên hai frame sạch của phần `train` (tách thêm `train_val` 15% theo track để early stopping), dùng `AdamW(lr=3e-4, weight_decay=1e-4)`, `CosineAnnealingLR`, AMP trên CUDA và patience = 5. Đóng băng backbone sau khi train. Checkpoint ngoài phải chứa `state_dict` và `meta` khớp `checkpoint_meta()`.
+- Resize toàn ảnh về 64×64 theo mặc định, chuẩn hóa ImageNet, ResNet18 có 43 đầu ra. Fine-tune trên hai frame sạch của phần `train` (tách thêm `train_val` 15% theo track để early stopping), áp dụng augmentation nhẹ an toàn cho biển báo trên `tr_fit` (`RandomAffine` ±10°, dịch ±8%, scale 0.9–1.1, `ColorJitter`, không lật ngang) và `label_smoothing = 0.05`, dùng `batch_size = 32`, `epochs = 100`, `AdamW(lr=3e-4, weight_decay=1e-4)`, `CosineAnnealingLR`, AMP trên CUDA và `patience = 8`. Đóng băng backbone sau khi train. Checkpoint ngoài phải chứa `state_dict` và `meta` khớp `checkpoint_meta()`.
 - Cache logits batch 1 theo frame và kiểu ảnh. Gaussian blur áp dụng sau resize để ghép 4 điều kiện in-distribution (`clean_clean`, `blur_clean`, `clean_blur`, `blur_blur`). Motion blur ngang chỉ dùng cho OOD (`motion_clean`) trên Frame-0. Khóa cache gồm cấu hình, manifest, nội dung ảnh, mã nguồn, seed, SHA checkpoint, runtime, `corruption_version` và phiên bản đặc trưng `roi-lap-lc-v1`.
 
 ## Hai quyết định trên một track
@@ -18,7 +18,8 @@
 
 - Gọi `u = 1[fusion đúng] − 1[Frame-0 đúng]` (`gain`).
 - Trên `dev_fit` (ảnh backbone chưa từng thấy khi train), dùng cross-fit `GroupKFold` 3 fold theo `track_id` để fit lại `StandardScaler` + `g0` + `g1` trong từng fold, tạo nhãn VOI ngoài fold: `v = (d1 − d0) × (u − λ·c2)`.
-- Fit `gate` (Ridge dự đoán `v` từ `x`), `mlp_u` (MLPRegressor trực tiếp học `u` từ `x`), `g1_roi` (Ridge học `u` từ `x + log_roi_area`), rồi refit `g0` và `g1` trên toàn `dev_fit`.
+- `g1(x, q)` dùng đặc trưng `x`, `q` và các tích tương tác chéo `x × q` (không có `x²`); `gate(x)` dùng đa thức bậc 2 của `x` (`x` và các cặp `x_i·x_j`) để học vùng bất định không đơn điệu như `window`. Tất cả bộ định tuyến tuyến tính và `mlp_u` được biên dịch sang suy luận NumPy thuần (`FastLinear` / `FastMLP`) nhằm loại bỏ overhead batch-1 khi chạy online.
+- Fit `gate` (Ridge dự đoán `v` từ đa thức bậc 2 của `x`), `mlp_u` (MLPRegressor trực tiếp học `u` từ `x`, fit 1 lần mỗi seed), `g1_roi` (Ridge học `u` từ `x + log_roi_area`), rồi refit `g0` và `g1` trên toàn `dev_fit`.
 - Trên `dev_cal`, chọn cặp `(λ, α)` từ `lambda_grid × alpha_grid`: ưu tiên các cặp đạt chi phí ước lượng không vượt chi phí thêm của `confidence@10%` và tối đa accuracy trên `dev_cal` (nếu chưa có cặp khả thi thì giảm thiểu độ vượt ngân sách).
 
 ## Hiệu chỉnh chi phí và khóa chính sách trên dev_cal

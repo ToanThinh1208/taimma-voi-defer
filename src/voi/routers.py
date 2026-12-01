@@ -38,8 +38,105 @@ def examples(table, cache, conditions):
     return pd.concat(blocks, ignore_index=True)
 
 
+def _poly2_features(x):
+    arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    x0, x1, x2 = arr[:, 0], arr[:, 1], arr[:, 2]
+    return np.column_stack((x0, x1, x2, x0 * x0, x1 * x1, x2 * x2, x0 * x1, x0 * x2, x1 * x2))
+
+
+def _interact_xq_features(xq):
+    arr = np.atleast_2d(np.asarray(xq, dtype=np.float64))
+    x = arr[:, :3]
+    q = arr[:, 3:]
+    inter = (x[:, :, None] * q[:, None, :]).reshape(len(arr), -1)
+    return np.hstack((x, q, inter))
+
+
+class FastLinear:
+    """Compiled StandardScaler + Ridge predictor using pure NumPy for batch-1 speed."""
+
+    def __init__(self, weights, bias, transform=None):
+        self.weights = np.asarray(weights, dtype=np.float64)
+        self.bias = float(bias)
+        self.transform = transform
+
+    @classmethod
+    def from_pipeline(cls, pipe, transform=None):
+        scaler = pipe.named_steps["standardscaler"]
+        reg = pipe.named_steps["ridge"]
+        scale = np.where(scaler.scale_ == 0.0, 1.0, scaler.scale_)
+        weights = np.asarray(reg.coef_, dtype=np.float64) / scale
+        bias = float(reg.intercept_ - np.dot(scaler.mean_, weights))
+        return cls(weights=weights, bias=bias, transform=transform)
+
+    def predict(self, x):
+        arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+        if self.transform is not None:
+            arr = self.transform(arr)
+        return np.sum(arr * self.weights, axis=1) + self.bias
+
+
+class _RidgeBuilder:
+    def __init__(self, alpha, transform=None):
+        self.alpha = float(alpha)
+        self.transform = transform
+
+    def fit(self, x, y):
+        arr = self.transform(x) if self.transform is not None else np.atleast_2d(np.asarray(x, dtype=np.float64))
+        pipe = make_pipeline(StandardScaler(), Ridge(alpha=self.alpha)).fit(arr, y)
+        return FastLinear.from_pipeline(pipe, transform=self.transform)
+
+
 def ridge(alpha):
-    return make_pipeline(StandardScaler(), Ridge(alpha=alpha))
+    return _RidgeBuilder(alpha)
+
+
+def ridge_gate(alpha):
+    return _RidgeBuilder(alpha, transform=_poly2_features)
+
+
+def ridge_interact(alpha):
+    return _RidgeBuilder(alpha, transform=_interact_xq_features)
+
+
+class FastMLP:
+    """Compiled StandardScaler + 1-hidden-layer ReLU MLPRegressor using pure NumPy."""
+
+    def __init__(self, mean, scale, w0, b0, w1, b1):
+        self.mean = np.asarray(mean, dtype=np.float64)
+        self.scale = np.asarray(scale, dtype=np.float64)
+        self.w0 = np.asarray(w0, dtype=np.float64)
+        self.b0 = np.asarray(b0, dtype=np.float64)
+        self.w1 = np.asarray(w1, dtype=np.float64)
+        self.b1 = np.asarray(b1, dtype=np.float64)
+
+    @classmethod
+    def from_pipeline(cls, pipe):
+        scaler = pipe.named_steps["standardscaler"]
+        mlp = pipe.named_steps["mlpregressor"]
+        scale = np.where(scaler.scale_ == 0.0, 1.0, scaler.scale_)
+        return cls(
+            mean=scaler.mean_,
+            scale=scale,
+            w0=mlp.coefs_[0],
+            b0=mlp.intercepts_[0],
+            w1=mlp.coefs_[1],
+            b1=mlp.intercepts_[1],
+        )
+
+    def predict(self, x):
+        arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+        z = (arr - self.mean) / self.scale
+        h = np.maximum(0.0, np.sum(z[:, :, None] * self.w0[None, :, :], axis=1) + self.b0)
+        return np.sum(h * self.w1[:, 0], axis=1) + float(self.b1[0])
+
+
+def _fit_mlp_u(x, y, seed):
+    pipe = make_pipeline(
+        StandardScaler(),
+        MLPRegressor(hidden_layer_sizes=(16,), solver="lbfgs", alpha=1e-2, max_iter=2000, random_state=seed),
+    ).fit(x, y)
+    return FastMLP.from_pipeline(pipe)
 
 
 @dataclass
@@ -71,7 +168,7 @@ class Routers:
         return out
 
 
-def fit(dev_fit, cfg, seed, defer_cost, lam=None, alpha=None):
+def fit(dev_fit, cfg, seed, defer_cost, lam=None, alpha=None, mlp_u=None):
     lam = float(cfg["cost_per_ms"] if lam is None else lam)
     alpha = float(cfg["ridge_alpha"] if alpha is None else alpha)
     x = dev_fit[CHEAP].to_numpy()
@@ -85,16 +182,13 @@ def fit(dev_fit, cfg, seed, defer_cost, lam=None, alpha=None):
     v = np.empty(len(y), dtype=np.float64)
     for learn, held in GroupKFold(folds).split(x, y, groups):
         a = ridge(alpha).fit(x[learn], y[learn]).predict(x[held]) > defer_cost
-        b = ridge(alpha).fit(xq[learn], y[learn]).predict(xq[held]) > defer_cost
+        b = ridge_interact(alpha).fit(xq[learn], y[learn]).predict(xq[held]) > defer_cost
         v[held] = (b.astype(int) - a.astype(int)) * (y[held] - defer_cost)
-    gate = ridge(alpha).fit(x, v)
+    gate = ridge_gate(alpha).fit(x, v)
     g0 = ridge(alpha).fit(x, y)
-    g1 = ridge(alpha).fit(xq, y)
+    g1 = ridge_interact(alpha).fit(xq, y)
     g1_roi = ridge(alpha).fit(x_roi, y)
-    mlp_u = make_pipeline(
-        StandardScaler(),
-        MLPRegressor(hidden_layer_sizes=(16,), solver="lbfgs", max_iter=500, random_state=seed),
-    ).fit(x, y)
+    mlp_u = _fit_mlp_u(x, y, seed) if mlp_u is None else mlp_u
     return Routers(g0=g0, g1=g1, g1_roi=g1_roi, mlp_u=mlp_u, gate=gate,
                    defer_cost=float(defer_cost), lam=lam, alpha=alpha)
 
@@ -118,6 +212,7 @@ def select_hyperparams(dev_fit, dev_cal, cfg, seed, costs_ms):
     conf_defer_mask = _budget_mask(-dev_cal.max_prob.to_numpy(), dev_cal.track_id.to_numpy(), k_def)
     conf_extra_ms = float(conf_defer_mask.mean() * float(costs_ms["defer"])) if len(dev_cal) else 0.0
 
+    mlp_u = _fit_mlp_u(dev_fit[CHEAP].to_numpy(), dev_fit.gain.to_numpy(), seed)
     records = []
     best = None
     best_routers = None
@@ -125,7 +220,7 @@ def select_hyperparams(dev_fit, dev_cal, cfg, seed, costs_ms):
         defer_cost = lam * float(costs_ms["defer"])
         q_cost = lam * float(costs_ms["quality"])
         for alpha in alphas:
-            routers = fit(dev_fit, cfg, seed, defer_cost, lam=lam, alpha=alpha)
+            routers = fit(dev_fit, cfg, seed, defer_cost, lam=lam, alpha=alpha, mlp_u=mlp_u)
             cal = routers.offline(dev_cal)
             scores = cal.gate.to_numpy()
             ids = cal.track_id.to_numpy()
@@ -154,7 +249,7 @@ def select_hyperparams(dev_fit, dev_cal, cfg, seed, costs_ms):
                 "defers": int(defer.sum()),
             })
             if feasible:
-                key = (0, -mean_acc, est_extra_ms, alpha, -lam)
+                key = (0, -mean_acc, -mean_utility, est_extra_ms, alpha, -lam)
             else:
                 key = (1, overshoot_ms, -mean_acc, alpha, -lam)
             if best is None or key < best:

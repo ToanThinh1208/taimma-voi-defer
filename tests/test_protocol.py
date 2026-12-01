@@ -1,20 +1,31 @@
 import json
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 from PIL import Image
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import Ridge
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 import torch
+from torchvision.transforms import ColorJitter, RandomAffine, RandomHorizontalFlip
 import yaml
 
+from voi.backbone import train_transform
 from voi.benchmark import Online, TrackPaths, evaluate, profile
 from voi.data import manifest, quality, read_image
 from voi.policies import Rule, budget_rule, calibrate, oracle_under_cost_budget
 from voi.report import _ci_verdict, holm_bonferroni, paired, reports
-from voi.routers import CHEAP, PAID, Routers, cheap, fit, select_hyperparams
+from voi.routers import (
+    CHEAP, PAID, Routers, _fit_mlp_u, _interact_xq_features, _poly2_features,
+    cheap, fit, ridge, ridge_gate, ridge_interact, select_hyperparams,
+)
 from voi.run import run
 
 
@@ -422,6 +433,114 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("dương nhưng loại mục tiêu", _ci_verdict(0.2, 0.8))
         self.assertIn("chưa loại +1", _ci_verdict(-0.2, 1.5))
         self.assertIn("chưa đạt biên +1", _ci_verdict(0.3, 1.5))
+
+    def test_fast_predictors_match_sklearn(self):
+        rng = np.random.default_rng(42)
+        n = 40
+        x = rng.normal(size=(n, 3))
+        x[:, 1] = 2.5  # constant/zero-variance column
+        q = rng.normal(size=(n, 3))
+        xq = np.hstack((x, q))
+        y = 0.7 * x[:, 0] - 0.3 * q[:, 1] + 0.4 * x[:, 0] * q[:, 2] + 0.2 * (x[:, 0] ** 2)
+
+        x_test = rng.normal(size=(12, 3))
+        x_test[:, 1] = 2.5
+        xq_test = np.hstack((x_test, rng.normal(size=(12, 3))))
+
+        for builder, transform, inp_tr, inp_te in [
+            (ridge(1.0), None, x, x_test),
+            (ridge_gate(1.0), _poly2_features, x, x_test),
+            (ridge_interact(1.0), _interact_xq_features, xq, xq_test),
+        ]:
+            fast = builder.fit(inp_tr, y)
+            tr_feat = transform(inp_tr) if transform is not None else inp_tr
+            te_feat = transform(inp_te) if transform is not None else inp_te
+            sk = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(tr_feat, y)
+            pred_fast = fast.predict(inp_te)
+            pred_sk = sk.predict(te_feat)
+            self.assertTrue(np.allclose(pred_fast, pred_sk, atol=1e-10, rtol=1e-10))
+            for i in range(len(inp_te)):
+                single_pred = fast.predict(inp_te[i:i + 1])
+                self.assertEqual(float(single_pred[0]), float(pred_fast[i]))
+
+        fast_mlp = _fit_mlp_u(x, y, seed=17)
+        sk_mlp = make_pipeline(
+            StandardScaler(),
+            MLPRegressor(hidden_layer_sizes=(16,), solver="lbfgs", alpha=1e-2, max_iter=2000, random_state=17),
+        ).fit(x, y)
+        pred_fast_mlp = fast_mlp.predict(x_test)
+        pred_sk_mlp = sk_mlp.predict(x_test)
+        self.assertTrue(np.allclose(pred_fast_mlp, pred_sk_mlp, atol=1e-10, rtol=1e-10))
+        for i in range(len(x_test)):
+            single_pred = fast_mlp.predict(x_test[i:i + 1])
+            self.assertEqual(float(single_pred[0]), float(pred_fast_mlp[i]))
+
+    def test_gate_poly2_captures_nonmonotonic_voi(self):
+        rng = np.random.default_rng(19)
+        p = rng.uniform(0.0, 1.0, size=200)
+        x = np.column_stack((p, rng.uniform(0.0, 0.5, size=200), 1.0 - p))
+        v = 0.7 - 4.0 * (p - 0.5) ** 2
+
+        lin = ridge(1.0).fit(x, v)
+        poly = ridge_gate(1.0).fit(x, v)
+        mse_lin = float(np.mean((lin.predict(x) - v) ** 2))
+        mse_poly = float(np.mean((poly.predict(x) - v) ** 2))
+        self.assertLess(mse_poly, mse_lin * 0.1)
+
+    def test_select_hyperparams_fits_mlp_once_without_warnings(self):
+        rng = np.random.default_rng(23)
+        rows = []
+        for idx in range(24):
+            rows.append({
+                "track_id": f"t_{idx:03d}",
+                "condition": "clean_clean",
+                "class_id": idx % 2,
+                "p0": 0,
+                "p15": idx % 2,
+                "pf": idx % 2,
+                "max_prob": float(rng.uniform(0.3, 0.95)),
+                "margin": float(rng.uniform(0.05, 0.6)),
+                "norm_entropy": float(rng.uniform(0.1, 0.9)),
+                "log_roi_area": float(rng.uniform(4.0, 8.0)),
+                "laplacian_var": float(rng.uniform(0.001, 0.05)),
+                "local_contrast": float(rng.uniform(0.02, 0.2)),
+                "gain": int(idx % 3 == 0),
+            })
+        df = pd.DataFrame(rows)
+        dev_fit = df.iloc[:14].reset_index(drop=True)
+        dev_cal = df.iloc[14:].reset_index(drop=True)
+        cfg = {
+            "folds": 3,
+            "ridge_alpha": 1.0,
+            "alpha_grid": [0.1, 1.0],
+            "cost_per_ms": 0.001,
+            "lambda_grid": [0.001, 0.01],
+            "acquire_budget": 0.20,
+            "defer_budget": 0.20,
+        }
+        costs_ms = {"gate": 0.005, "quality": 0.05, "defer": 1.0}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with patch("voi.routers._fit_mlp_u", wraps=_fit_mlp_u) as mock_mlp:
+                _, records = select_hyperparams(dev_fit, dev_cal, cfg, seed=17, costs_ms=costs_ms)
+        self.assertEqual(len(records), 4)
+        self.assertEqual(mock_mlp.call_count, 1)
+        conv_warnings = [w for w in caught if issubclass(w.category, ConvergenceWarning)]
+        self.assertEqual(len(conv_warnings), 0)
+
+    def test_train_augment_flag_and_recipe(self):
+        cfg = {
+            "normalize_mean": [0.485, 0.456, 0.406],
+            "normalize_std": [0.229, 0.224, 0.225],
+            "train_augment": True,
+        }
+        aug = train_transform(cfg)
+        types = [type(t) for t in aug.transforms]
+        self.assertIn(RandomAffine, types)
+        self.assertIn(ColorJitter, types)
+        self.assertNotIn(RandomHorizontalFlip, types)
+        out = aug(Image.new("RGB", (32, 32), (120, 80, 40)))
+        self.assertEqual(tuple(out.shape), (3, 32, 32))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import torch
 from .backbone import sync, transform
 from .data import quality, read_image
 from .policies import offline_outcomes
-from .routers import CHEAP, cheap, ridge
+from .routers import CHEAP, cheap, ridge, ridge_gate, ridge_interact
 
 
 @dataclass(frozen=True)
@@ -117,9 +117,9 @@ class Online:
 
 def profile(online, sample_source, cfg, seed):
     rows = list(sample_source.sample(min(len(sample_source), cfg["profile_tracks"]), random_state=seed).itertuples())
-    gate_probe = ridge(cfg["ridge_alpha"]).fit(np.eye(3), [0., 1., -1.])
+    gate_probe = ridge_gate(cfg["ridge_alpha"]).fit(np.eye(3), [0., 1., -1.])
     g0_probe = ridge(cfg["ridge_alpha"]).fit(np.eye(3), [0., 1., -1.])
-    g1_probe = ridge(cfg["ridge_alpha"]).fit(np.eye(6), [0., 1., -1., 0., 1., -1.])
+    g1_probe = ridge_interact(cfg["ridge_alpha"]).fit(np.eye(6), [0., 1., -1., 0., 1., -1.])
     for i in range(cfg["online_warmup"]):
         online.track(rows[i % len(rows)], ("clean", "clean"), forced=(True, True, gate_probe, g1_probe))
     logs = []

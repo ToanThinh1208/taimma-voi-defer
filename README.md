@@ -23,7 +23,7 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 PYTHONPATH=src python -m voi.run --data /duong/dan/gtsrb --out results --device cpu
 ```
 
-Cấu hình mặc định nằm trong [gtsrb.yaml](configs/gtsrb.yaml) (`image_size: 64`, `epochs: 30` với early stopping, AMP trên CUDA, chia 4 split `train` / `dev_fit` / `dev_cal` / `eval`, cross-fit 3 fold trên `dev_fit`, 10.000 mẫu bootstrap) và chi tiết giao thức nằm trong [RULE_LOGIC.md](RULE_LOGIC.md).
+Cấu hình mặc định nằm trong [gtsrb.yaml](configs/gtsrb.yaml) (`image_size: 64`, `epochs: 100` với early stopping, AMP trên CUDA, chia 4 split `train` / `dev_fit` / `dev_cal` / `eval`, cross-fit 3 fold trên `dev_fit`, 10.000 mẫu bootstrap) và chi tiết giao thức nằm trong [RULE_LOGIC.md](RULE_LOGIC.md).
 
 ## Đọc kết quả
 

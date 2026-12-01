@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from torchvision.models import ResNet18_Weights, resnet18
-from torchvision.transforms import Compose, Normalize, ToTensor
+from torchvision.transforms import ColorJitter, Compose, Normalize, RandomAffine, ToTensor
 
 from .data import digest, file_hash, quality, read_image
 
@@ -16,10 +16,22 @@ def transform(cfg):
     return Compose([ToTensor(), Normalize(cfg["normalize_mean"], cfg["normalize_std"])])
 
 
+def train_transform(cfg):
+    if not cfg.get("train_augment", False):
+        return transform(cfg)
+    return Compose([
+        RandomAffine(degrees=10, translate=(0.08, 0.08), scale=(0.9, 1.1)),
+        ColorJitter(brightness=0.25, contrast=0.25, saturation=0.2),
+        ToTensor(),
+        Normalize(cfg["normalize_mean"], cfg["normalize_std"]),
+    ])
+
+
 class Frames(Dataset):
-    def __init__(self, root, paths, labels, mode, cfg, with_quality=False, log_roi_areas=None):
+    def __init__(self, root, paths, labels, mode, cfg, with_quality=False, log_roi_areas=None, augment=False):
         self.root, self.paths, self.labels = root, list(paths), list(labels)
-        self.mode, self.cfg, self.convert = mode, cfg, transform(cfg)
+        self.mode, self.cfg = mode, cfg
+        self.convert = train_transform(cfg) if augment else transform(cfg)
         self.with_quality = with_quality
         self.log_roi_areas = None if log_roi_areas is None else list(log_roi_areas)
         self.window = int(cfg.get("local_contrast_window", 7))
@@ -80,7 +92,10 @@ def prepare_model(root, table, cfg, seed, split_key, device, folder, external, p
     meta = checkpoint_meta(cfg, split_key, seed)
     recipe_keys = ("epochs", "early_stopping_patience", "learning_rate", "weight_decay",
                    "batch_size", "imagenet", "amp", "train_val_fraction")
-    recipe = digest({k: cfg[k] for k in recipe_keys})
+    recipe_cfg = {k: cfg[k] for k in recipe_keys}
+    recipe_cfg["train_augment"] = bool(cfg.get("train_augment", False))
+    recipe_cfg["label_smoothing"] = float(cfg.get("label_smoothing", 0.0))
+    recipe = digest(recipe_cfg)
     local = folder / f"resnet18-{digest([meta, recipe])}.pt"
     external_path = Path(external) / f"seed-{seed}.pt" if external else None
     path = external_path if external_path and external_path.exists() else local
@@ -96,9 +111,11 @@ def prepare_model(root, table, cfg, seed, split_key, device, folder, external, p
         model = make_model(cfg, cfg["imagenet"]).to(device)
         train = table[table.split.eq("train")]
         tr_fit, tr_val = _split_train_val(train, seed, cfg["train_val_fraction"])
-        fit_frames = Frames(root, [*tr_fit.frame0, *tr_fit.frame15], list(tr_fit.class_id) * 2, "clean", cfg)
+        fit_frames = Frames(root, [*tr_fit.frame0, *tr_fit.frame15], list(tr_fit.class_id) * 2,
+                            "clean", cfg, augment=bool(cfg.get("train_augment", False)))
         fit_loader = DataLoader(fit_frames, batch_size=cfg["batch_size"], shuffle=True,
                                 generator=torch.Generator().manual_seed(seed))
+        label_smoothing = float(cfg.get("label_smoothing", 0.0))
         val_loader = None
         if len(tr_val) > 0:
             val_frames = Frames(root, [*tr_val.frame0, *tr_val.frame15], list(tr_val.class_id) * 2, "clean", cfg)
@@ -124,12 +141,12 @@ def prepare_model(root, table, cfg, seed, split_key, device, folder, external, p
                 x, y = x.to(device), y.to(device)
                 if use_amp:
                     with torch.amp.autocast("cuda", enabled=True):
-                        loss = nn.functional.cross_entropy(model(x), y)
+                        loss = nn.functional.cross_entropy(model(x), y, label_smoothing=label_smoothing)
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
                 else:
-                    loss = nn.functional.cross_entropy(model(x), y)
+                    loss = nn.functional.cross_entropy(model(x), y, label_smoothing=label_smoothing)
                     loss.backward()
                     opt.step()
             scheduler.step()
