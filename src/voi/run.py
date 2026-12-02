@@ -301,6 +301,15 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
             )
             latency_cal = latency_cal_for(seed, online, cal_offline, conf_rule, routers_by_mode)
             primary_r = routers_by_mode[primary_fusion]
+            alpha_by_mode = {
+                mode: {
+                    "seed": int(seed),
+                    "fusion_mode": mode,
+                    "alpha_g0": getattr(r_m, "alpha_g0", r_m.alpha),
+                    "alpha_g1_roi": getattr(r_m, "alpha_g1_roi", r_m.alpha),
+                }
+                for mode, r_m in routers_by_mode.items()
+            }
             locked = dict(
                 rules=[asdict(r) for r in rules],
                 oracle=oracle,
@@ -308,6 +317,9 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
                 defer_cost=primary_r.defer_cost,
                 lam=primary_r.lam,
                 alpha=primary_r.alpha,
+                alpha_g0=getattr(primary_r, "alpha_g0", primary_r.alpha),
+                alpha_g1_roi=getattr(primary_r, "alpha_g1_roi", primary_r.alpha),
+                alpha_by_mode=alpha_by_mode,
                 hp_grid=hp_grid,
                 locked_taus=locked_taus,
                 tau_tuning=tau_tuning,

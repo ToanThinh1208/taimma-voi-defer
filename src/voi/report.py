@@ -586,3 +586,488 @@ def _write_legacy_summary(folder, status, rq1_df, rq2_df):
             f"{'có' if r.within_latency_tolerance else 'không'} | {verdict} |"
         )
     (folder / "summary.md").write_text("\n".join(text) + "\n", encoding="utf-8")
+
+
+def _two_sided_boot_p(boot_diffs: np.ndarray) -> float:
+    if len(boot_diffs) == 0 or np.all(boot_diffs == 0.0):
+        return 1.0
+    p_le = float(np.mean(boot_diffs <= 0.0))
+    p_ge = float(np.mean(boot_diffs >= 0.0))
+    return float(min(1.0, 2.0 * min(p_le, p_ge)))
+
+
+def _resolve_domain_conditions(present_conds, id_conditions=None, ood_conditions=None):
+    present = set(present_conds)
+    id_list = (
+        [c for c in CONDITIONS if c in present]
+        if id_conditions is None
+        else [c for c in id_conditions if c in present]
+    )
+    ood_list = (
+        [c for c in OOD if c in present]
+        if ood_conditions is None
+        else [c for c in ood_conditions if c in present]
+    )
+    return id_list, ood_list
+
+
+def paired_fixed_budget_bootstrap(
+    eval_df: pd.DataFrame,
+    budget: float = 0.10,
+    fusion_mode: str = "mean",
+    n_bootstrap: int = 10000,
+    bootstrap_seed: int = 17,
+    id_conditions=None,
+    ood_conditions=None,
+    chunk_size: int = 500,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Paired track-ID bootstrap re-ranking top-k within each draw using shared samples."""
+    from .fixed_budget import (
+        LOCKED_COMPARISONS,
+        PRIMARY_ROUTERS,
+        budget_k,
+        rank_priorities,
+        router_scores_frame0,
+        select_topk_mask,
+    )
+
+    if eval_df.empty:
+        raise ValueError("eval_df is empty; cannot run paired bootstrap")
+    if int(n_bootstrap) <= 0:
+        raise ValueError("n_bootstrap must be positive")
+
+    work = eval_df.copy()
+    if "seed" not in work.columns:
+        work["seed"] = 0
+    if "condition" not in work.columns:
+        work["condition"] = "clean_clean"
+
+    seeds = sorted(int(s) for s in work["seed"].unique())
+    present_conds = sorted(str(c) for c in work["condition"].unique())
+    id_conds, ood_conds = _resolve_domain_conditions(present_conds, id_conditions, ood_conditions)
+
+    canonical_ids = np.sort(work["track_id"].unique())
+    n_tracks = len(canonical_ids)
+    k = budget_k(n_tracks, float(budget))
+    pf_col = f"pf_{fusion_mode}" if f"pf_{fusion_mode}" in work.columns else "pf"
+
+    block_data = {}
+    orig_acc = {}
+    boot_acc = {}
+
+    for seed in seeds:
+        for cond in present_conds:
+            blk = work[(work["seed"] == seed) & (work["condition"] == cond)]
+            if len(blk) != n_tracks or blk["track_id"].duplicated().any():
+                raise ValueError(f"Expected {n_tracks} unique tracks in ({seed}, {cond}), got {len(blk)}")
+            blk = blk.set_index("track_id").reindex(canonical_ids).reset_index()
+            if blk["class_id"].isna().any():
+                raise ValueError(f"Missing track_ids in ({seed}, {cond})")
+
+            y = blk["class_id"].to_numpy(dtype=np.int64)
+            p0 = blk["p0"].to_numpy(dtype=np.int64)
+            pf = blk[pf_col].to_numpy(dtype=np.int64)
+            p0_correct = (p0 == y).astype(np.float64)
+            gain = (pf == y).astype(np.float64) - p0_correct
+            scores = router_scores_frame0(blk, fusion_mode=fusion_mode)
+
+            prios = {}
+            for r_key in PRIMARY_ROUTERS:
+                prios[r_key] = rank_priorities(scores[r_key], canonical_ids)
+                mask = select_topk_mask(scores[r_key], canonical_ids, k)
+                orig_acc[(seed, cond, r_key)] = float(p0_correct.mean() + gain[mask].sum() / float(n_tracks))
+                boot_acc[(seed, cond, r_key)] = np.empty(int(n_bootstrap), dtype=np.float64)
+            block_data[(seed, cond)] = (p0_correct, gain, prios)
+
+    rng = np.random.default_rng(int(bootstrap_seed))
+    done = 0
+    step = max(1, int(chunk_size))
+    while done < int(n_bootstrap):
+        c_len = min(step, int(n_bootstrap) - done)
+        idx = rng.integers(0, n_tracks, size=(c_len, n_tracks))
+        for (seed, cond), (p0_correct, gain, prios) in block_data.items():
+            p0_sum = p0_correct[idx].sum(axis=1)
+            if k == 0:
+                acc_base = p0_sum / float(n_tracks)
+                for r_key in PRIMARY_ROUTERS:
+                    boot_acc[(seed, cond, r_key)][done:done + c_len] = acc_base
+            elif k == n_tracks:
+                acc_both = (p0_sum + gain[idx].sum(axis=1)) / float(n_tracks)
+                for r_key in PRIMARY_ROUTERS:
+                    boot_acc[(seed, cond, r_key)][done:done + c_len] = acc_both
+            else:
+                gain_b = gain[idx]
+                for r_key in PRIMARY_ROUTERS:
+                    prio_b = prios[r_key][idx]
+                    top_pos = np.argpartition(prio_b, k - 1, axis=1)[:, :k]
+                    sel_gain = np.take_along_axis(gain_b, top_pos, axis=1).sum(axis=1)
+                    boot_acc[(seed, cond, r_key)][done:done + c_len] = (p0_sum + sel_gain) / float(n_tracks)
+        done += c_len
+
+    summary_rows = []
+    detail_rows = []
+
+    domains = []
+    if id_conds:
+        domains.append(("ID", "primary", id_conds))
+    if ood_conds:
+        domains.append(("OOD", "ood_check", ood_conds))
+
+    for domain_name, role, cond_list in domains:
+        for r_a, r_b, comp_label in LOCKED_COMPARISONS:
+            orig_seed_diffs = []
+            boot_seed_diffs = []
+            for seed in seeds:
+                orig_a_s = float(np.mean([orig_acc[(seed, c, r_a)] for c in cond_list]))
+                orig_b_s = float(np.mean([orig_acc[(seed, c, r_b)] for c in cond_list]))
+                boot_a_s = np.mean([boot_acc[(seed, c, r_a)] for c in cond_list], axis=0)
+                boot_b_s = np.mean([boot_acc[(seed, c, r_b)] for c in cond_list], axis=0)
+                diff_orig_s = 100.0 * (orig_a_s - orig_b_s)
+                diff_boot_s = 100.0 * (boot_a_s - boot_b_s)
+                orig_seed_diffs.append(diff_orig_s)
+                boot_seed_diffs.append(diff_boot_s)
+
+                lo_s, hi_s = np.quantile(diff_boot_s, [0.025, 0.975])
+                detail_rows.append({
+                    "scope": "seed_domain",
+                    "seed": int(seed),
+                    "domain": domain_name,
+                    "condition": f"{domain_name.lower()}_pooled",
+                    "comparison": comp_label,
+                    "router_a": r_a,
+                    "router_b": r_b,
+                    "diff_pp": float(diff_orig_s),
+                    "ci_low_pp": float(lo_s),
+                    "ci_high_pp": float(hi_s),
+                    "boot_mean_pp": float(np.mean(diff_boot_s)),
+                    "boot_se_pp": float(np.std(diff_boot_s, ddof=1)) if len(diff_boot_s) > 1 else 0.0,
+                    "p_value": _two_sided_boot_p(diff_boot_s),
+                    "n_tracks": int(n_tracks),
+                    "k": int(k),
+                    "n_bootstrap": int(n_bootstrap),
+                })
+
+                for c in cond_list:
+                    d_orig_c = 100.0 * (orig_acc[(seed, c, r_a)] - orig_acc[(seed, c, r_b)])
+                    d_boot_c = 100.0 * (boot_acc[(seed, c, r_a)] - boot_acc[(seed, c, r_b)])
+                    lo_c, hi_c = np.quantile(d_boot_c, [0.025, 0.975])
+                    detail_rows.append({
+                        "scope": "seed_condition",
+                        "seed": int(seed),
+                        "domain": domain_name,
+                        "condition": c,
+                        "comparison": comp_label,
+                        "router_a": r_a,
+                        "router_b": r_b,
+                        "diff_pp": float(d_orig_c),
+                        "ci_low_pp": float(lo_c),
+                        "ci_high_pp": float(hi_c),
+                        "boot_mean_pp": float(np.mean(d_boot_c)),
+                        "boot_se_pp": float(np.std(d_boot_c, ddof=1)) if len(d_boot_c) > 1 else 0.0,
+                        "p_value": _two_sided_boot_p(d_boot_c),
+                        "n_tracks": int(n_tracks),
+                        "k": int(k),
+                        "n_bootstrap": int(n_bootstrap),
+                    })
+
+            overall_orig = float(np.mean(orig_seed_diffs))
+            overall_boot = np.mean(boot_seed_diffs, axis=0)
+            lo, hi = np.quantile(overall_boot, [0.025, 0.975])
+            summary_rows.append({
+                "domain": domain_name,
+                "role": role,
+                "comparison": comp_label,
+                "label": f"{comp_label} ({domain_name})",
+                "router_a": r_a,
+                "router_b": r_b,
+                "diff_pp": overall_orig,
+                "ci_low_pp": float(lo),
+                "ci_high_pp": float(hi),
+                "boot_mean_pp": float(np.mean(overall_boot)),
+                "boot_se_pp": float(np.std(overall_boot, ddof=1)) if len(overall_boot) > 1 else 0.0,
+                "p_value": _two_sided_boot_p(overall_boot),
+                "n_tracks": int(n_tracks),
+                "k": int(k),
+                "n_seeds": len(seeds),
+                "n_conditions": len(cond_list),
+                "n_bootstrap": int(n_bootstrap),
+                "fusion_mode": str(fusion_mode),
+                "ci_type": "conditional_on_backbones",
+            })
+
+    return pd.DataFrame(summary_rows), pd.DataFrame(detail_rows)
+
+
+def build_table1_fixed_budget(
+    fixed_df: pd.DataFrame,
+    budget: float = 0.10,
+    id_conditions=None,
+    ood_conditions=None,
+) -> pd.DataFrame:
+    """Build Paper Table 1: 5 routers x (ID, OOD) mean +/- sample SD (%) at exact top-k."""
+    from .fixed_budget import TABLE1_LABELS, TABLE1_ROWS
+
+    if fixed_df.empty:
+        return pd.DataFrame()
+    sub = fixed_df[np.isclose(fixed_df["budget"].astype(float), float(budget))].copy()
+    if sub.empty:
+        raise ValueError(f"No fixed-budget rows found for budget={budget}")
+
+    id_conds, ood_conds = _resolve_domain_conditions(
+        sub["condition"].unique(), id_conditions, ood_conditions
+    )
+    k_val = int(sub["k"].iloc[0])
+    n_tracks = int(sub["n_tracks"].iloc[0])
+    n_seeds = int(sub["seed"].nunique())
+    fusion_mode = str(sub["fusion_mode"].iloc[0]) if "fusion_mode" in sub.columns else "mean"
+
+    def _domain_stats(router_key: str, cond_list: list[str]):
+        if not cond_list:
+            return np.nan, np.nan, "—"
+        r_df = sub[(sub["router"] == router_key) & (sub["condition"].isin(cond_list))]
+        if r_df.empty:
+            return np.nan, np.nan, "—"
+        per_seed = 100.0 * r_df.groupby("seed", sort=True)["accuracy"].mean()
+        mean_val = float(per_seed.mean())
+        if len(per_seed) > 1:
+            sd_val = float(per_seed.std(ddof=1))
+            cell = f"{mean_val:.2f} ± {sd_val:.2f}"
+        else:
+            sd_val = np.nan
+            cell = f"{mean_val:.2f} (1 seed)"
+        return mean_val, sd_val, cell
+
+    rows = []
+    for r_key in TABLE1_ROWS:
+        id_mean, id_sd, id_cell = _domain_stats(r_key, id_conds)
+        ood_mean, ood_sd, ood_cell = _domain_stats(r_key, ood_conds)
+        rows.append({
+            "Router": TABLE1_LABELS[r_key],
+            "ID": id_cell,
+            "OOD": ood_cell,
+            "router_key": r_key,
+            "id_mean_pct": id_mean,
+            "id_sd_pct": id_sd,
+            "ood_mean_pct": ood_mean,
+            "ood_sd_pct": ood_sd,
+            "k": k_val,
+            "n_tracks": n_tracks,
+            "n_seeds": n_seeds,
+            "fusion_mode": fusion_mode,
+        })
+    return pd.DataFrame(rows)
+
+
+def build_table2_online_cost(
+    online_df: pd.DataFrame,
+    id_conditions=None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build Paper Table 2: 6 policies on ID online T4 cost (acc, % exit F0, CNN passes, mean/p95 ms)."""
+    from .fixed_budget import TABLE2_LABELS, TABLE2_POLICIES
+
+    if online_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    id_conds, _ = _resolve_domain_conditions(online_df["condition"].unique(), id_conditions, [])
+    sub = online_df[online_df["condition"].isin(id_conds) & online_df["policy"].isin(TABLE2_POLICIES)].copy()
+    if sub.empty:
+        raise ValueError("No matching ID online rows for Table 2 policies")
+
+    by_seed_rows = []
+    for (seed, pol), blk in sub.groupby(["seed", "policy"], sort=True):
+        router_name = str(blk["router"].iloc[0]) if "router" in blk.columns else str(pol).split("__")[0]
+        if router_name in ("frame15", "always_both"):
+            pct_f0 = 0.0
+        elif router_name == "frame0":
+            pct_f0 = 100.0
+        else:
+            pct_f0 = 100.0 * float((~blk["defer"].astype(bool)).mean())
+
+        if router_name in ("frame0", "frame15"):
+            cnn_passes = 1.0
+        elif router_name == "always_both":
+            cnn_passes = 2.0
+        else:
+            cnn_passes = 1.0 + float(blk["n_read15"].astype(float).mean())
+
+        lat_sources = (
+            ",".join(sorted(set(blk["latency_source"].astype(str))))
+            if "latency_source" in blk.columns
+            else "measured"
+        )
+        by_seed_rows.append({
+            "seed": int(seed),
+            "policy_key": pol,
+            "Policy": TABLE2_LABELS.get(pol, pol),
+            "router": router_name,
+            "rows": int(len(blk)),
+            "accuracy_pct": 100.0 * float(blk["correct"].astype(float).mean()),
+            "pct_exit_f0": pct_f0,
+            "cnn_passes_per_track": cnn_passes,
+            "mean_ms": float(blk["latency_ms"].astype(float).mean()),
+            "p50_ms": float(blk["latency_ms"].astype(float).median()),
+            "p95_ms": float(blk["latency_ms"].astype(float).quantile(0.95)),
+            "latency_source": lat_sources,
+        })
+
+    by_seed_df = pd.DataFrame(by_seed_rows)
+    table2_rows = []
+    for pol in TABLE2_POLICIES:
+        p_df = by_seed_df[by_seed_df["policy_key"] == pol]
+        if p_df.empty:
+            continue
+        n_seeds = int(len(p_df))
+        acc_sd = float(p_df["accuracy_pct"].std(ddof=1)) if n_seeds > 1 else np.nan
+        mean_sd = float(p_df["mean_ms"].std(ddof=1)) if n_seeds > 1 else np.nan
+        p95_sd = float(p_df["p95_ms"].std(ddof=1)) if n_seeds > 1 else np.nan
+        sources = ",".join(sorted(set(",".join(p_df["latency_source"]).split(","))))
+        table2_rows.append({
+            "Policy": TABLE2_LABELS[pol],
+            "Accuracy (%)": round(float(p_df["accuracy_pct"].mean()), 2),
+            "% trả ở F0": round(float(p_df["pct_exit_f0"].mean()), 2),
+            "Số lượt CNN/biển": round(float(p_df["cnn_passes_per_track"].mean()), 4),
+            "Mean (ms)": round(float(p_df["mean_ms"].mean()), 3),
+            "P95 (ms)": round(float(p_df["p95_ms"].mean()), 3),
+            "policy_key": pol,
+            "n_seeds": n_seeds,
+            "accuracy_sd_pct": acc_sd,
+            "mean_ms_sd": mean_sd,
+            "p95_ms_sd": p95_sd,
+            "latency_source": sources,
+        })
+    return pd.DataFrame(table2_rows), by_seed_df
+
+
+def plot_figure1_paired_diff(summary_df: pd.DataFrame, out_path, title: str | None = None):
+    """Plot Figure 1: point estimates + 95% paired CI for Margin-Confidence and Ridge-Margin."""
+    if summary_df.empty:
+        raise ValueError("summary_df is empty; cannot plot Figure 1")
+
+    plot_df = summary_df.iloc[::-1].reset_index(drop=True)
+    fig, ax = plt.subplots(figsize=(7.6, max(2.8, 0.72 * len(plot_df) + 1.2)), layout="constrained")
+    ax.axvline(0.0, color="#444444", linestyle="--", linewidth=1.1, zorder=1)
+
+    y_pos = np.arange(len(plot_df), dtype=float)
+    domain_styles = {
+        "ID": ("#1f77b4", "o"),
+        "OOD": ("#d95f02", "s"),
+    }
+
+    all_vals = []
+    for idx, row in plot_df.iterrows():
+        color, marker = domain_styles.get(str(row["domain"]), ("#333333", "o"))
+        est = float(row["diff_pp"])
+        lo = float(row["ci_low_pp"])
+        hi = float(row["ci_high_pp"])
+        all_vals.extend([lo, hi, est, 0.0])
+        ax.errorbar(
+            est,
+            y_pos[idx],
+            xerr=[[max(0.0, est - lo)], [max(0.0, hi - est)]],
+            fmt=marker,
+            color=color,
+            ecolor=color,
+            elinewidth=2.0,
+            capsize=4.5,
+            markersize=7.0,
+            zorder=3,
+        )
+
+    domains_in_plot = plot_df["domain"].tolist()
+    for idx in range(len(domains_in_plot) - 1):
+        if domains_in_plot[idx] != domains_in_plot[idx + 1]:
+            ax.axhline(idx + 0.5, color="#cccccc", linestyle=":", linewidth=1.0, zorder=0)
+
+    span = max(0.5, max(all_vals) - min(all_vals))
+    pad = 0.28 * span
+    ax.set_xlim(min(all_vals) - 0.15 * span, max(all_vals) + pad * 1.45)
+    for idx, row in plot_df.iterrows():
+        est = float(row["diff_pp"])
+        lo = float(row["ci_low_pp"])
+        hi = float(row["ci_high_pp"])
+        ax.text(
+            hi + 0.04 * span,
+            y_pos[idx],
+            f"{est:+.2f} [{lo:+.2f}, {hi:+.2f}] pp",
+            va="center",
+            ha="left",
+            fontsize=9,
+            color="#222222",
+        )
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(plot_df["label"].tolist(), fontsize=10)
+    ax.set_xlabel("Chênh lệch accuracy (điểm phần trăm)", fontsize=10)
+    ax.set_title(title or "Hình 1. Chênh lệch accuracy ghép cặp (bootstrap 95% CI theo track)", fontsize=11)
+    ax.grid(axis="x", alpha=0.25)
+
+    out_path = os.fspath(out_path)
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+    return out_path
+
+
+def write_paper_summary(folder, table1_df: pd.DataFrame, table2_df: pd.DataFrame, diff_df: pd.DataFrame, meta: dict):
+    """Write concise paper_summary.md containing strictly Table 1, Table 2, and Figure 1."""
+    k_val = int(table1_df["k"].iloc[0]) if not table1_df.empty else 0
+    n_tracks = int(table1_df["n_tracks"].iloc[0]) if not table1_df.empty else 0
+    n_seeds = int(table1_df["n_seeds"].iloc[0]) if not table1_df.empty else 0
+    n_boot = int(meta.get("bootstrap_samples", 10000))
+    run_mode = meta.get("run_mode", "full")
+    eval_role = meta.get("eval_role", "exploratory")
+    base_sha = meta.get("baseline_git_sha", "")
+    bench_sha = meta.get("benchmark_git_sha", "")
+    seeds_str = ", ".join(str(s) for s in meta.get("seeds", []))
+
+    lines = [
+        "# Kết quả benchmark GTSRB",
+        "",
+        f"- Chế độ: `{run_mode}` | Trạng thái split: `{eval_role}` | Seed: `{seeds_str}`",
+        f"- Commit mốc cũ: `{base_sha}` | Commit code benchmark mới: `{bench_sha}`",
+        "",
+        "## Bảng 1. Accuracy ở đúng 26 lượt",
+        "",
+        "| Router | ID (%) | OOD (%) |",
+        "|---|---:|---:|",
+    ]
+    for r in table1_df.itertuples():
+        lines.append(f"| {r.Router} | {r.ID} | {r.OOD} |")
+    lines.extend([
+        "",
+        f"*Chú thích Bảng 1*: Mean Fusion, ngân sách cố định `k = {k_val}` / `N = {n_tracks}` track "
+        f"({100.0 * k_val / max(1, n_tracks):.1f}%), trung bình ± SD mẫu qua {n_seeds} seed. "
+        f"Trạng thái đánh giá: `{eval_role}`.",
+        "",
+        "## Bảng 2. Chi phí online trên T4",
+        "",
+        "| Policy | Accuracy (%) | % trả ở F0 | Số lượt CNN/biển | Mean (ms) | P95 (ms) |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for r in table2_df.itertuples(index=False):
+        lines.append(
+            f"| {r[0]} | {r[1]:.2f} | {r[2]:.2f} | {r[3]:.4f} | {r[4]:.3f} | {r[5]:.3f} |"
+        )
+    lines.extend([
+        "",
+        f"*Chú thích Bảng 2*: Đo trên ID với Mean Fusion, batch size = 1, tổng hợp bằng trung bình đều qua các điều kiện ID và {n_seeds} seed. "
+        "Độ trễ phần cứng đo từ khi xử lý ảnh; thời gian chờ vật lý giữa hai khung hình cần timestamp thực tế.",
+        "",
+        "## Hình 1. Chênh lệch accuracy ghép cặp",
+        "",
+        "| Phép so sánh | Ước lượng (pp) | CI 95% (pp) | Vai trò |",
+        "|---|---:|---|---|",
+    ])
+    for r in diff_df.itertuples():
+        lines.append(
+            f"| {r.label} | {r.diff_pp:+.2f} | [{r.ci_low_pp:+.2f}, {r.ci_high_pp:+.2f}] | {r.role} |"
+        )
+    lines.extend([
+        "",
+        "![Hình 1](figure1_paired_diff.png)",
+        "",
+        f"*Chú thích Hình 1*: {n_boot:,} mẫu bootstrap ghép cặp theo track ID (dùng chung mẫu cho mọi policy, seed và điều kiện, "
+        "xếp hạng lại top-k trong từng mẫu); CI 95% có điều kiện trên các backbone đã huấn luyện. "
+        "ID là phép so chính; OOD kiểm tra khi đổi sang motion blur.",
+    ])
+    out_file = folder / "paper_summary.md"
+    out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_file

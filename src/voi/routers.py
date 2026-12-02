@@ -173,6 +173,10 @@ class Routers:
     defer_cost: float
     lam: float
     alpha: float
+    alpha_g0: float | None = None
+    alpha_g1_roi: float | None = None
+    seed: int | None = None
+    fusion_mode: str = "mean"
 
     def offline(self, table, suffix=""):
         x = table[CHEAP].to_numpy()
@@ -208,13 +212,38 @@ def offline_all_modes(table, routers_by_mode, primary_fusion):
     return out
 
 
+def _eval_per_condition_topk(scores_cal, dev_cal, pf_col, defer_budget):
+    """Evaluate top-k deferral accuracy per condition on dev_cal and pool equally across conditions."""
+    from .fixed_budget import budget_k, select_topk_mask
+
+    if len(dev_cal) == 0:
+        return 0.0, 0
+    work = dev_cal.assign(_score=np.asarray(scores_cal, dtype=np.float64))
+    if "condition" not in work.columns:
+        k_def = budget_k(len(work), defer_budget)
+        mask = select_topk_mask(work["_score"].to_numpy(), work["track_id"].to_numpy(), k_def)
+        pred = np.where(mask, work[pf_col].to_numpy(), work["p0"].to_numpy())
+        return float(np.mean(pred == work["class_id"].to_numpy())), int(mask.sum())
+
+    cond_accs = []
+    total_defers = 0
+    for _, cond_df in work.groupby("condition", sort=True):
+        k_c = budget_k(len(cond_df), defer_budget)
+        mask_c = select_topk_mask(cond_df["_score"].to_numpy(), cond_df["track_id"].to_numpy(), k_c)
+        pred_c = np.where(mask_c, cond_df[pf_col].to_numpy(), cond_df["p0"].to_numpy())
+        cond_accs.append(float(np.mean(pred_c == cond_df["class_id"].to_numpy())))
+        total_defers += int(mask_c.sum())
+    return float(np.mean(cond_accs)), int(total_defers)
+
+
 def select_zero_cost_routers(dev_fit, dev_cal, cfg, seed, costs_ms, fusion_mode="mean"):
-    """Fit zero-cost routers (g0, g0_roi, mlp_u) for a fusion mode and tune alpha on dev_cal."""
+    """Fit zero-cost routers on dev_fit and select alpha separately for g0 and g1_roi on dev_cal."""
     gain_col = f"gain_{fusion_mode}" if f"gain_{fusion_mode}" in dev_fit.columns else "gain"
     pf_col = f"pf_{fusion_mode}" if f"pf_{fusion_mode}" in dev_cal.columns else "pf"
     lam = float(cfg["cost_per_ms"])
     defer_cost = lam * float(costs_ms["defer"])
     alphas = [float(v) for v in cfg.get("alpha_grid") or [cfg["ridge_alpha"]]]
+    defer_budget = float(cfg.get("defer_budget", 0.10))
 
     x_fit = dev_fit[CHEAP].to_numpy()
     x_roi_fit = dev_fit[CHEAP + ROI_ONLY].to_numpy()
@@ -222,47 +251,67 @@ def select_zero_cost_routers(dev_fit, dev_cal, cfg, seed, costs_ms, fusion_mode=
 
     x_cal = dev_cal[CHEAP].to_numpy()
     x_roi_cal = dev_cal[CHEAP + ROI_ONLY].to_numpy()
-    p0_cal = dev_cal.p0.to_numpy()
-    pf_cal = dev_cal[pf_col].to_numpy()
-    y_cal = dev_cal.class_id.to_numpy()
-    ids_cal = dev_cal.track_id.to_numpy()
 
-    k_def = min(len(dev_cal), max(1, int(round(len(dev_cal) * cfg.get("defer_budget", 0.10))))) if len(dev_cal) else 0
     mlp_u = _fit_mlp_u(x_fit, y_fit, seed)
 
     records = []
-    best_key = None
-    best_pair = None
-    best_alpha = alphas[0]
+    best_g0_key = None
+    best_g0 = None
+    best_alpha_g0 = alphas[0]
+
+    best_roi_key = None
+    best_g1_roi = None
+    best_alpha_roi = alphas[0]
+
     for alpha in alphas:
         g0 = ridge(alpha).fit(x_fit, y_fit)
         g1_roi = ridge(alpha).fit(x_roi_fit, y_fit)
-        defer_roi = _budget_mask(g1_roi.predict(x_roi_cal), ids_cal, k_def)
-        defer_g0 = _budget_mask(g0.predict(x_cal), ids_cal, k_def)
-        acc_roi = float(np.mean(np.where(defer_roi, pf_cal, p0_cal) == y_cal))
-        acc_g0 = float(np.mean(np.where(defer_g0, pf_cal, p0_cal) == y_cal))
+        acc_g0, defers_g0 = _eval_per_condition_topk(g0.predict(x_cal), dev_cal, pf_col, defer_budget)
+        acc_roi, defers_roi = _eval_per_condition_topk(g1_roi.predict(x_roi_cal), dev_cal, pf_col, defer_budget)
         records.append({
-            "fusion_mode": fusion_mode,
+            "seed": int(seed),
+            "fusion_mode": str(fusion_mode),
             "alpha": float(alpha),
-            "acc_g0_roi": acc_roi,
             "acc_g0": acc_g0,
-            "defers": int(defer_roi.sum()),
+            "acc_g0_roi": acc_roi,
+            "defers_g0": defers_g0,
+            "defers_g0_roi": defers_roi,
+            "defers": defers_g0,
+            "selection_rule": "per_condition_topk",
+            "selected_g0": False,
+            "selected_g0_roi": False,
         })
-        key = (-acc_roi, -acc_g0, alpha)
-        if best_key is None or key < best_key:
-            best_key = key
-            best_pair = (g0, g1_roi)
-            best_alpha = float(alpha)
+        key_g0 = (-acc_g0, alpha)
+        if best_g0_key is None or key_g0 < best_g0_key:
+            best_g0_key = key_g0
+            best_g0 = g0
+            best_alpha_g0 = float(alpha)
+
+        key_roi = (-acc_roi, alpha)
+        if best_roi_key is None or key_roi < best_roi_key:
+            best_roi_key = key_roi
+            best_g1_roi = g1_roi
+            best_alpha_roi = float(alpha)
+
+    for rec in records:
+        if rec["alpha"] == float(best_alpha_g0):
+            rec["selected_g0"] = True
+        if rec["alpha"] == float(best_alpha_roi):
+            rec["selected_g0_roi"] = True
 
     routers = Routers(
-        g0=best_pair[0],
+        g0=best_g0,
         g1=None,
-        g1_roi=best_pair[1],
+        g1_roi=best_g1_roi,
         mlp_u=mlp_u,
         gate=None,
         defer_cost=float(defer_cost),
         lam=lam,
-        alpha=float(best_alpha),
+        alpha=float(best_alpha_g0),
+        alpha_g0=float(best_alpha_g0),
+        alpha_g1_roi=float(best_alpha_roi),
+        seed=int(seed),
+        fusion_mode=str(fusion_mode),
     )
     return routers, records
 

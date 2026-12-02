@@ -19,13 +19,38 @@ import yaml
 
 from voi.backbone import train_transform
 from voi.benchmark import Online, TrackPaths, evaluate, profile
-from voi.data import CONDITIONS, manifest, quality, read_image
+from voi.benchmark_pipeline import (
+    annotate_manifest_eval_role,
+    collect_online_table2_logs,
+    fit_and_score_seed,
+    make_benchmark_config,
+    recover_or_build_seed_cache,
+    required_frame_mode_pairs,
+    verify_or_write_protocol_lock,
+)
+from voi.data import COLUMNS, CONDITIONS, manifest, quality, read_image
+from voi.fixed_budget import (
+    budget_k,
+    evaluate_fixed_budget,
+    select_topk_mask,
+    verify_fixed_budget_invariants,
+)
 from voi.fusion import FUSION_MODES, fuse_logits, fuse_logits_np, tune_fusion_tau
 from voi.policies import Rule, budget_rule, calibrate, offline_outcomes, oracle_under_cost_budget
-from voi.report import _ci_verdict, holm_bonferroni, paired, reports
+from voi.report import (
+    _ci_verdict,
+    build_table1_fixed_budget,
+    build_table2_online_cost,
+    holm_bonferroni,
+    paired,
+    paired_fixed_budget_bootstrap,
+    plot_figure1_paired_diff,
+    reports,
+    write_paper_summary,
+)
 from voi.routers import (
     CHEAP, PAID, Routers, _fit_mlp_u, _interact_xq_features, _poly2_features,
-    cheap, fit, ridge, ridge_gate, ridge_interact, select_hyperparams,
+    cheap, fit, ridge, ridge_gate, ridge_interact, select_hyperparams, select_zero_cost_routers,
 )
 from voi.run import run
 
@@ -703,6 +728,350 @@ class ProtocolTest(unittest.TestCase):
                 self.assertEqual(res["prediction"], expected)
                 self.assertEqual(res["n_read15"], 1)
                 self.assertEqual(res["n_quality"], 0)
+
+    def test_fixed_budget_topk_exact_and_invariants(self):
+        self.assertEqual(budget_k(261, 0.10), 26)
+        self.assertEqual(budget_k(10, 0.0), 0)
+        self.assertEqual(budget_k(10, 1.0), 10)
+
+        # Tied scores must break deterministically by track_id hash regardless of input row order.
+        scores = np.array([0.5, 0.5, 0.5, 0.5, 0.9], dtype=float)
+        ids = np.array(["trk_a", "trk_b", "trk_c", "trk_d", "trk_e"])
+        m1 = select_topk_mask(scores, ids, 3)
+        perm = np.array([3, 1, 4, 0, 2])
+        m2 = select_topk_mask(scores[perm], ids[perm], 3)
+        self.assertEqual(int(m1.sum()), 3)
+        self.assertTrue(bool(m1[4]))
+        self.assertEqual(set(ids[m1]), set(ids[perm][m2]))
+
+        rng = np.random.default_rng(7)
+        rows = []
+        for seed in (17, 29):
+            for cond in ("clean_clean", "blur_clean"):
+                for i in range(25):
+                    y = i % 3
+                    p0 = y if i < 16 else (y + 1) % 3
+                    pf = y if i >= 12 else (y + 1) % 3
+                    rows.append({
+                        "seed": seed,
+                        "condition": cond,
+                        "track_id": f"00000_{i:05d}",
+                        "class_id": y,
+                        "p0": p0,
+                        "p15": pf,
+                        "pf_mean": pf,
+                        "max_prob": 0.4 if i % 4 == 0 else float(rng.uniform(0.3, 0.95)),
+                        "margin": 0.1 if i % 4 == 0 else float(rng.uniform(0.05, 0.6)),
+                        "g0_mean": float(rng.normal(scale=0.3)),
+                    })
+        eval_df = pd.DataFrame(rows)
+        inv = verify_fixed_budget_invariants(eval_df, budget=0.10, fusion_mode="mean")
+        self.assertTrue(inv["all_passed"])
+        self.assertEqual(inv["blocks_checked"], 4)
+        self.assertEqual(inv["k_values"], [2])
+
+        fixed_df = evaluate_fixed_budget(eval_df, budgets=(0.10,), fusion_mode="mean")
+        self.assertEqual(len(fixed_df), 4 * 5)
+        for (_, _), grp in fixed_df.groupby(["seed", "condition"]):
+            by_r = grp.set_index("router")
+            self.assertGreaterEqual(by_r.loc["oracle", "accuracy"], by_r.loc["ridge_basic", "accuracy"])
+            self.assertGreaterEqual(by_r.loc["oracle", "accuracy"], by_r.loc["margin", "accuracy"])
+            self.assertGreaterEqual(by_r.loc["oracle", "accuracy"], by_r.loc["confidence", "accuracy"])
+
+    def test_select_zero_cost_routers_separate_alpha_g0(self):
+        # Construct dev_fit + multi-condition dev_cal where g0 strictly prefers alpha=1000.0
+        # while g1_roi prefers alpha=0.01, proving g0 no longer follows g1_roi's alpha.
+        rng = np.random.default_rng(7)
+        n_fit = 60
+        z = rng.normal(size=n_fit)
+        w = rng.normal(size=n_fit)
+        dev_fit = pd.DataFrame({
+            "track_id": [f"f_{i:03d}" for i in range(n_fit)],
+            "condition": ["clean_clean"] * n_fit,
+            "class_id": np.ones(n_fit, dtype=int),
+            "p0": np.zeros(n_fit, dtype=int),
+            "pf_mean": np.ones(n_fit, dtype=int),
+            "gain_mean": 0.2 * z + w,
+            "max_prob": z + 0.05 * w,
+            "margin": z,
+            "norm_entropy": rng.normal(scale=0.01, size=n_fit),
+            "log_roi_area": -w + 0.5 * z,
+        })
+
+        cal_rows = []
+        for cond in ("clean_clean", "blur_clean"):
+            for i in range(30):
+                pos = i < 3
+                cal_rows.append({
+                    "track_id": f"c_{i:03d}",
+                    "condition": cond,
+                    "class_id": 1,
+                    "p0": 0 if pos else 1,
+                    "pf_mean": 1 if pos else 0,
+                    "gain_mean": 1 if pos else -1,
+                    "max_prob": (2.0 if pos else -2.0) + 0.05 * (-2.0 if pos else 2.0),
+                    "margin": 2.0 if pos else -2.0,
+                    "norm_entropy": 0.0,
+                    "log_roi_area": 2.0 if pos else -2.0,
+                })
+        dev_cal = pd.DataFrame(cal_rows)
+        cfg = {
+            "ridge_alpha": 1.0,
+            "alpha_grid": [0.01, 1000.0],
+            "cost_per_ms": 0.001,
+            "defer_budget": 0.10,
+        }
+        routers, records = select_zero_cost_routers(
+            dev_fit, dev_cal, cfg, seed=17, costs_ms={"gate": 0.0, "quality": 0.0, "defer": 1.0}, fusion_mode="mean"
+        )
+        self.assertEqual(len(records), 2)
+        self.assertEqual(routers.alpha_g0, 1000.0)
+        self.assertEqual(routers.alpha_g1_roi, 0.01)
+        self.assertEqual(routers.alpha, 1000.0)
+        self.assertEqual(routers.seed, 17)
+        self.assertEqual(routers.fusion_mode, "mean")
+        self.assertTrue(all(r["selection_rule"] == "per_condition_topk" for r in records))
+
+    def test_paired_fixed_budget_bootstrap_and_paper_outputs(self):
+        rng = np.random.default_rng(123)
+        eval_rows = []
+        online_rows = []
+        for seed in (17, 29, 42):
+            for cond in ("clean_clean", "blur_clean", "motion_clean"):
+                for i in range(20):
+                    tid = f"00000_{i:05d}"
+                    y = i % 3
+                    p0 = y if i < 12 else (y + 1) % 3
+                    pf = y if i < 16 else (y + 2) % 3
+                    m_score = float(0.05 if i >= 12 else 0.7)
+                    c_score = float(0.8 if i >= 12 else 0.5)
+                    r_score = float(0.9 if i in (12, 13, 14) else -0.5)
+                    eval_rows.append({
+                        "seed": seed,
+                        "condition": cond,
+                        "track_id": tid,
+                        "class_id": y,
+                        "p0": p0,
+                        "p15": pf,
+                        "pf_mean": pf,
+                        "max_prob": c_score,
+                        "margin": m_score,
+                        "g0_mean": r_score,
+                    })
+                    if cond in ("clean_clean", "blur_clean"):
+                        for pol, rtr, defer_flag in [
+                            ("frame0", "frame0", False),
+                            ("frame15", "frame15", True),
+                            ("always_both__mean", "always_both", True),
+                            ("confidence__mean", "confidence", i in (12, 13)),
+                            ("margin__mean", "margin", i in (12, 13)),
+                            ("ridge_basic__mean", "ridge_basic", i in (12, 13)),
+                        ]:
+                            correct = (pf == y) if defer_flag else (p0 == y)
+                            online_rows.append({
+                                "seed": seed,
+                                "condition": cond,
+                                "track_id": tid,
+                                "policy": pol,
+                                "router": rtr,
+                                "correct": bool(correct),
+                                "defer": bool(defer_flag),
+                                "n_read15": int(defer_flag),
+                                "latency_ms": float(0.4 + 0.3 * int(defer_flag) + rng.uniform(0.0, 0.05)),
+                                "latency_source": "remeasured_online",
+                            })
+
+        eval_df = pd.DataFrame(eval_rows)
+        fixed_df = evaluate_fixed_budget(eval_df, budgets=(0.10,), fusion_mode="mean")
+        t1 = build_table1_fixed_budget(fixed_df, budget=0.10)
+        self.assertEqual(len(t1), 5)
+        self.assertEqual(
+            t1["Router"].tolist(),
+            ["Random (kỳ vọng)", "Confidence", "Margin", "Ridge", "Oracle (cận trên)"],
+        )
+        self.assertIn("±", t1.iloc[0]["ID"])
+        self.assertIn("±", t1.iloc[0]["OOD"])
+
+        t2, t2_seed = build_table2_online_cost(pd.DataFrame(online_rows))
+        self.assertEqual(len(t2), 6)
+        self.assertEqual(len(t2_seed), 18)
+        f15_row = t2[t2["policy_key"] == "frame15"].iloc[0]
+        self.assertAlmostEqual(f15_row["% trả ở F0"], 0.0)
+        self.assertAlmostEqual(f15_row["Số lượt CNN/biển"], 1.0)
+        f0_row = t2[t2["policy_key"] == "frame0"].iloc[0]
+        self.assertAlmostEqual(f0_row["% trả ở F0"], 100.0)
+        self.assertAlmostEqual(f0_row["Số lượt CNN/biển"], 1.0)
+        ab_row = t2[t2["policy_key"] == "always_both__mean"].iloc[0]
+        self.assertAlmostEqual(ab_row["% trả ở F0"], 0.0)
+        self.assertAlmostEqual(ab_row["Số lượt CNN/biển"], 2.0)
+
+        fig1_df, detail_df = paired_fixed_budget_bootstrap(
+            eval_df,
+            budget=0.10,
+            fusion_mode="mean",
+            n_bootstrap=80,
+            bootstrap_seed=17,
+        )
+        self.assertEqual(len(fig1_df), 4)
+        self.assertFalse(detail_df.empty)
+        self.assertTrue((fig1_df["ci_low_pp"] <= fig1_df["diff_pp"]).all())
+        self.assertTrue((fig1_df["diff_pp"] <= fig1_df["ci_high_pp"]).all())
+
+        # Boundary k=0 and k=N bootstrap diffs must collapse to zero.
+        fig0, _ = paired_fixed_budget_bootstrap(eval_df, budget=0.0, fusion_mode="mean", n_bootstrap=20)
+        self.assertTrue(np.allclose(fig0["diff_pp"], 0.0))
+        self.assertTrue(np.allclose(fig0["ci_low_pp"], 0.0))
+        self.assertTrue(np.allclose(fig0["ci_high_pp"], 0.0))
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d)
+            png_path = plot_figure1_paired_diff(fig1_df, out_dir / "figure1_paired_diff.png")
+            self.assertTrue(Path(png_path).is_file())
+            self.assertGreater(Path(png_path).stat().st_size, 1000)
+            md_path = write_paper_summary(
+                out_dir,
+                t1,
+                t2,
+                fig1_df,
+                meta={
+                    "run_mode": "full",
+                    "eval_role": "exploratory",
+                    "seeds": [17, 29, 42],
+                    "bootstrap_samples": 80,
+                    "baseline_git_sha": "e357f23906ac1623b1a6ab7634814ee2534a0747",
+                    "benchmark_git_sha": "testsha",
+                },
+            )
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("Bảng 1", md_text)
+            self.assertIn("Bảng 2", md_text)
+            self.assertIn("Hình 1", md_text)
+
+    def test_benchmark_pipeline_cache_recovery_selective_remeasure_and_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            old_out = Path(d) / "old_run"
+            new_out = Path(d) / "new_benchmark"
+            _write_synthetic_gtsrb(root, classes=(0, 1), tracks_per_class=8, size=16)
+
+            base_cfg = {
+                "seeds": [17],
+                "split_seed": 17,
+                "dev_fit_fraction": 0.15,
+                "dev_cal_fraction": 0.15,
+                "eval_fraction": 0.20,
+                "train_val_fraction": 0.25,
+                "image_size": 16,
+                "crop": "full_frame",
+                "normalize_mean": [0.485, 0.456, 0.406],
+                "normalize_std": [0.229, 0.224, 0.225],
+                "fusion": "mean_logits",
+                "fusion_modes": ["mean", "entropy_weighted"],
+                "primary_fusion": "mean",
+                "tau_grid": [1.0, 2.0],
+                "tau_tune_scope": "always_both",
+                "early_stop_oracle": False,
+                "include_legacy_policies": False,
+                "corruption_version": "pil-v2",
+                "gaussian_radius": 1.6,
+                "motion_width": 5,
+                "epochs": 1,
+                "early_stopping_patience": 1,
+                "batch_size": 4,
+                "learning_rate": 0.0003,
+                "weight_decay": 0.0001,
+                "amp": False,
+                "imagenet": False,
+                "folds": 2,
+                "ridge_alpha": 1.0,
+                "alpha_grid": [0.1, 1.0],
+                "cost_per_ms": 0.001,
+                "lambda_grid": [0.001],
+                "acquire_budget": 0.10,
+                "defer_budget": 0.10,
+                "sensitivity_budgets": [0.05, 0.10, 0.25],
+                "local_contrast_window": 3,
+                "bootstrap_samples": 20,
+                "profile_tracks": 2,
+                "cal_timing_repeats": 2,
+                "online_warmup": 1,
+                "hours": 1,
+                "report_reserve_hours": 0.1,
+                "optional_throughput": False,
+            }
+            base_cfg_path = Path(d) / "base.yaml"
+            base_cfg_path.write_text(yaml.safe_dump(base_cfg), encoding="utf-8")
+            run(data=root, out=old_out, config=base_cfg_path, device="cpu")
+
+            bench_cfg = make_benchmark_config("smoke_test", base_cfg_path, eval_role="exploratory")
+            table = manifest(root, bench_cfg, old_out / "manifest.csv")
+            split_sha = json.loads((old_out / "provenance.json").read_text(encoding="utf-8"))["manifest_sha"]
+            ann = annotate_manifest_eval_role(table, eval_role="exploratory")
+            self.assertEqual(set(ann["eval_role"]), {"non_eval", "exploratory"})
+
+            # Lock protocol in exploratory mode, then enforce match in confirmatory mode.
+            lock_payload = {"primary_fusion": "mean", "defer_budget": 0.10, "alpha_grid": [0.1, 1.0]}
+            verify_or_write_protocol_lock(new_out, lock_payload, eval_role="exploratory")
+            verify_or_write_protocol_lock(new_out, lock_payload, eval_role="confirmatory")
+            with self.assertRaisesRegex(ValueError, "Protocol lock mismatch"):
+                verify_or_write_protocol_lock(
+                    new_out,
+                    {"primary_fusion": "entropy_weighted", "defer_budget": 0.10, "alpha_grid": [0.1, 1.0]},
+                    eval_role="confirmatory",
+                )
+
+            req_pairs = required_frame_mode_pairs(bench_cfg)
+            rec = recover_or_build_seed_cache(
+                root, table[COLUMNS], bench_cfg, 17, split_sha, torch.device("cpu"),
+                new_out, old_results=old_out, required_pairs=req_pairs,
+            )
+            self.assertEqual(rec["recovery_mode"], "recovered_cached_logits")
+
+            old_proto = rec["old_protocol"]
+            costs_ms = old_proto["seeds"]["17"]["costs_ms"]
+            fit_res = fit_and_score_seed(
+                table, rec["cache"], bench_cfg, 17, costs_ms,
+                dev_conditions=bench_cfg["dev_id_conditions"],
+                eval_conditions=bench_cfg["eval_id_conditions"],
+            )
+
+            # Force ridge_basic alpha mismatch in old_protocol copy to test selective re-measurement.
+            rec_mod = dict(rec)
+            old_proto_mod = json.loads(json.dumps(old_proto))
+            old_proto_mod["seeds"]["17"]["alpha_by_mode"]["mean"]["alpha_g0"] = 999.0
+            rec_mod["old_protocol"] = old_proto_mod
+
+            online_df = collect_online_table2_logs(
+                root,
+                {17: fit_res["eval_scores"]},
+                {17: fit_res["rules"]},
+                {17: fit_res["routers_primary"]},
+                {17: rec_mod},
+                bench_cfg,
+                torch.device("cpu"),
+                old_results=old_out,
+                force_remeasure=False,
+            )
+            src_by_pol = online_df.groupby("policy")["latency_source"].unique().to_dict()
+            self.assertEqual(list(src_by_pol["frame0"]), ["reused_old_log"])
+            self.assertEqual(list(src_by_pol["confidence__mean"]), ["reused_old_log"])
+            self.assertEqual(list(src_by_pol["ridge_basic__mean"]), ["remeasured_online"])
+
+            # Delete one old .npz cache file and verify checkpoint regeneration recovers cleanly without retraining.
+            old_npz_files = sorted((old_out / "cache/17").glob("*.npz"))
+            self.assertTrue(len(old_npz_files) >= 1)
+            old_npz_files[0].unlink()
+            rec_regen = recover_or_build_seed_cache(
+                root, table[COLUMNS], bench_cfg, 17, split_sha, torch.device("cpu"),
+                new_out, old_results=old_out, required_pairs=req_pairs,
+            )
+            self.assertEqual(rec_regen["recovery_mode"], "regenerated_logits_from_checkpoint")
+
+            # Verify 6-cell notebook JSON structure.
+            nb_path = Path(__file__).resolve().parents[1] / "notebooks/run_voi_defer.ipynb"
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+            self.assertEqual(len(code_cells), 6)
 
 
 if __name__ == "__main__":

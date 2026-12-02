@@ -7,10 +7,10 @@ Thí nghiệm đo hai quyết định tuần tự khi nhận dạng biển báo 
 
 ## Chạy trên Kaggle
 
-1. Import `notebooks/run_voi_defer.ipynb` vào Kaggle. Bật Internet, chọn GPU T4 × 2 và gắn dataset `meowmeowmeowmeowmeow/gtsrb-german-traffic-sign` qua **Add Input**.
-2. Nếu có checkpoint tương thích, gắn thư mục chứa `seed-17.pt`, `seed-29.pt` hoặc `seed-42.pt` và đặt `VOI_CHECKPOINTS`. Với split cũ, đặt `VOI_MANIFEST` trỏ tới manifest gốc.
-3. Đặt `RUN_MODE` trong cell đầu (`"test"` cho smoke test nhanh vào `results-test/`, `"full"` cho cấu hình đầy đủ vào `results/`) rồi chọn **Run All**.
-4. Mở `/kaggle/working/results/summary.md` và chọn **Save Version** để giữ kết quả.
+1. Import `notebooks/run_voi_defer.ipynb` vào Kaggle. Bật Internet, chọn GPU T4 (ưu tiên một T4 rảnh khi đo latency batch 1) và gắn dataset `meowmeowmeowmeowmeow/gtsrb-german-traffic-sign` qua **Add Input**.
+2. Nếu có kết quả/cache cũ từ commit mốc `e357f23906ac1623b1a6ab7634814ee2534a0747`, gắn vào Input và đặt `VOI_OLD_RESULTS` (hoặc đặt `VOI_CHECKPOINTS` và `VOI_MANIFEST`).
+3. Trong Cell 0 đặt `RUN_MODE` (`"smoke_test"` để kiểm tra nhanh seed 17 / `clean_clean` / 100 bootstrap vào `results_benchmark_smoke/`, hoặc `"full"` cho 3 seed `17/29/42`, 6 điều kiện, 10.000 bootstrap vào `results_benchmark/`) và `EVAL_ROLE` (`"exploratory"` hoặc `"confirmatory"`), rồi chọn **Run All**.
+4. Notebook gồm 6 cell (`0. Cấu hình và nguồn dữ liệu` -> `5. Xuất kết quả`), mặc định chỉ hiển thị Bảng 1, Bảng 2 và Hình 1 cùng `paper_summary.md` và các CSV chi tiết trong `results_benchmark/`.
 
 ## Chạy từ terminal
 
@@ -23,19 +23,14 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 PYTHONPATH=src python -m voi.run --data /duong/dan/gtsrb --out results --device cpu
 ```
 
-Cấu hình mặc định nằm trong [gtsrb.yaml](configs/gtsrb.yaml) (`image_size: 64`, `epochs: 100` với early stopping, AMP trên CUDA, chia 4 split `train` / `dev_fit` / `dev_cal` / `eval`, cross-fit 3 fold trên `dev_fit`, 10.000 mẫu bootstrap) và chi tiết giao thức nằm trong [RULE_LOGIC.md](RULE_LOGIC.md).
+Cấu hình mặc định nằm trong [gtsrb.yaml](configs/gtsrb.yaml) (`image_size: 64`, `primary_fusion: mean`, `epochs: 100` với early stopping, AMP trên CUDA, chia 4 split `train` / `dev_fit` / `dev_cal` / `eval`, 10.000 mẫu bootstrap ghép cặp) và chi tiết giao thức nằm trong [RULE_LOGIC.md](RULE_LOGIC.md).
 
-## Đọc kết quả
+## Đầu ra benchmark cố định ngân sách
 
-| File trong thư mục kết quả | Nội dung |
+| File trong `results_benchmark/` | Nội dung |
 |---|---|
-| `manifest.csv` | Cặp frame, mã track, `log_roi_area`, nhãn và 4 split |
-| `protocol.json` | Siêu tham số chọn trên `dev_cal`, chi phí profile, dung sai latency, ngưỡng khóa và oracle |
-| `provenance.json` | SHA dữ liệu, config, code, checkpoint, phiên bản phần mềm và GPU |
-| `cost_profile.csv` | Các lần đo ghép cặp trên cùng track cho phí `gate`, `quality` (kèm `g1`) và `defer` |
-| `track_results.parquet` | Từng quyết định, phân rã `added/cancelled` & `fixed/introduced`, chi phí và latency |
-| `rq1.csv` | Chỉ số RQ1 theo điều kiện và `id_pooled`: accuracy, macro-F1, CI 95%, `p_holm`, độ nhạy |
-| `rq1_sensitivity.csv` | Độ nhạy RQ1 từ cache tại các ngân sách mua `5% / 10% / 15% / 25%` |
-| `rq2.csv` | Chỉ số RQ2 so với `confidence@10%`: latency mean/P50/P95, tiết kiệm, dung sai, VRAM, GPU-giờ |
-| `rq2_sensitivity.csv` | Đường cong deferral RQ2 từ cache tại các ngân sách chuyển tiếp `5% / 10% / 15% / 25%` (theo Jitkrittum et al., 2023) |
-| `accuracy_latency.png`, `summary.md` | Hình tổng hợp và bảng kết luận riêng cho RQ1 và RQ2 |
+| `manifest.csv`, `protocol_lock.json`, `provenance.json` | Manifest kèm cột `eval_role`, khóa giao thức trước tập xác nhận, SHA mốc `e357f23` và SHA code mới |
+| `eval_scores.parquet`, `alpha_selection.csv` | Điểm Frame-0 của Confidence, Margin, Ridge (`g0_mean`) và chọn `alpha` riêng cho `ridge_basic` trên `dev_cal` |
+| `fixed_budget_by_seed_condition.csv` | Kết quả top-k (`5% / 10% / 25%`) gồm Random (kỳ vọng), Confidence, Margin, Ridge, Oracle và số ca sửa/làm sai |
+| `table1_fixed_budget.csv`, `table2_online_cost.csv`, `figure1_paired_diff.png` | Hai bảng và một hình chính cho paper (`paper_summary.md`) |
+| `paired_bootstrap_details.csv`, `online_tracks.parquet` | 10.000 bootstrap ghép cặp theo track ID (xếp hạng lại top-k) và log online T4 batch 1 |
