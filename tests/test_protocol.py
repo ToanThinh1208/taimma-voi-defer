@@ -1511,6 +1511,203 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(inc["missing_folds"], [2])
             done2.write_text(done2_backup, encoding="utf-8")
 
+    def test_review_full_rejects_empty_pilot_and_wrong_261_list(self):
+        from voi.data import digest, identify_pilot_tracks, scan_tracks_pre_dedup
+        from voi.proposal_pipeline import (
+            create_synthetic_proposal_dataset,
+            stage0_setup_and_provenance,
+            stage1_inventory_pilot_and_lock,
+        )
+
+        cfg_path = Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            synth = create_synthetic_proposal_dataset(root, n_classes=4, tracks_per_class=12, seed=17)
+            valid_pilot = pd.read_csv(synth["pilot_manifest_path"], dtype={"track_id": str})
+            expected_ids = sorted(valid_pilot[valid_pilot["split"] == "eval"]["track_id"].tolist())
+            expected_count = len(expected_ids)
+            expected_sha = digest(expected_ids)
+
+            # 1) Manifest with valid columns but 0 eval rows must be rejected.
+            empty_eval_path = Path(d) / "empty_eval.csv"
+            no_eval = valid_pilot.copy()
+            no_eval["split"] = "train"
+            no_eval.to_csv(empty_eval_path, index=False)
+            with self.assertRaisesRegex(ValueError, "0 split=eval"):
+                identify_pilot_tracks(root, {}, pilot_manifest_path=empty_eval_path)
+
+            ctx_empty = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_empty",
+                config_path=cfg_path,
+                pilot_manifest_path=empty_eval_path,
+                device_str="cpu",
+            )
+            ctx_empty["cfg"]["proposal"]["expected_pilot_count"] = expected_count
+            with self.assertRaisesRegex(ValueError, "0 split=eval"):
+                stage1_inventory_pilot_and_lock(ctx_empty)
+
+            # 2) Manifest with exact expected_count=8 IDs (without full=261 count error) but WRONG list vs trusted sha.
+            wrong_list = valid_pilot.copy()
+            wrong_list["split"] = "train"
+            # Pick the LAST 2 tracks per class as eval instead of the FIRST 2 tracks per class.
+            for _, grp in wrong_list.groupby("class_id", sort=True):
+                wrong_list.loc[grp.index[-2:], "split"] = "eval"
+            wrong_list_path = Path(d) / "wrong_list.csv"
+            wrong_list.to_csv(wrong_list_path, index=False)
+            ctx_wrong = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_wrong_list",
+                config_path=cfg_path,
+                pilot_manifest_path=wrong_list_path,
+                pilot_ids_sha=expected_sha,
+                device_str="cpu",
+            )
+            ctx_wrong["cfg"]["proposal"]["expected_pilot_count"] = expected_count
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                stage1_inventory_pilot_and_lock(ctx_wrong)
+
+            # 3) Manifest missing 261 count in full mode (using default expected_pilot_count=261) must be rejected.
+            ctx_bad_cnt = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_bad_cnt",
+                config_path=cfg_path,
+                pilot_manifest_path=synth["pilot_manifest_path"],
+                device_str="cpu",
+            )
+            with self.assertRaisesRegex(ValueError, "Expected exactly 261"):
+                stage1_inventory_pilot_and_lock(ctx_bad_cnt)
+
+            # 4) Valid pilot manifest matching expected_count & sha succeeds and records all IDs pre-dedup.
+            ctx_ok = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_ok",
+                config_path=cfg_path,
+                pilot_manifest_path=synth["pilot_manifest_path"],
+                pilot_ids_sha=expected_sha,
+                device_str="cpu",
+            )
+            ctx_ok["cfg"]["proposal"]["expected_pilot_count"] = expected_count
+            s1_ok = stage1_inventory_pilot_and_lock(ctx_ok)
+            self.assertEqual(s1_ok["pilot_info"]["n_pilot"], expected_count)
+            excl_ids = pd.read_csv(Path(d) / "out_ok/pilot_excluded_ids.csv", dtype={"track_id": str})
+            self.assertEqual(sorted(excl_ids["track_id"].tolist()), expected_ids)
+            self.assertTrue(excl_ids["in_pre_dedup_inventory"].all())
+
+    def test_review_pilot_duplicate_image_excluded_both_id_orders(self):
+        from voi.data import build_proposal_manifest, identify_pilot_tracks, scan_tracks_pre_dedup
+        from voi.proposal_pipeline import make_proposal_config
+
+        cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+        for pilot_is_larger in (False, True):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d) / "data"
+                df = _write_synthetic_gtsrb(root, classes=(0, 1), tracks_per_class=8, size=16)
+                # Duplicate pixel images of track 00000_00000 onto track 00000_00007.
+                for frame in (0, 15):
+                    src = root / f"Train/0/00000_00000_{frame:05d}.png"
+                    dst = root / f"Train/0/00000_00007_{frame:05d}.png"
+                    with Image.open(src) as im:
+                        im.save(dst)
+
+                # Build historical manifest with either 00000_00000 (smaller ID) or 00000_00007 (larger ID) as pilot.
+                pilot_tid = "00000_00007" if pilot_is_larger else "00000_00000"
+                other_tid = "00000_00000" if pilot_is_larger else "00000_00007"
+                man_rows = []
+                for cls in (0, 1):
+                    for trk in range(8):
+                        tid = f"{cls:05d}_{trk:05d}"
+                        sp = "eval" if tid in (pilot_tid, "00001_00000") else "train"
+                        man_rows.append({
+                            "class_id": cls,
+                            "track_id": tid,
+                            "frame0": f"Train/{cls}/{tid}_00000.png",
+                            "frame15": f"Train/{cls}/{tid}_00015.png",
+                            "log_roi_area": float(np.log(12 * 12)),
+                            "split": sp,
+                        })
+                man_path = Path(d) / "pilot_manifest.csv"
+                pd.DataFrame(man_rows).to_csv(man_path, index=False)
+
+                pre_df, pre_excl, _ = scan_tracks_pre_dedup(root, cfg)
+                pilot_info = identify_pilot_tracks(root, cfg, pilot_manifest_path=man_path, pre_dedup_df=pre_df)
+                pool, all_excl, _, _ = build_proposal_manifest(
+                    pre_df, pilot_info, cfg, exclusions_df=pre_excl, pre_dedup_df=pre_df
+                )
+
+                pool_ids = set(pool["track_id"].astype(str))
+                self.assertNotIn(pilot_tid, pool_ids)
+                self.assertNotIn(other_tid, pool_ids)
+                pilot_hashes = set(pilot_info["pilot_pixel_hashes"])
+                pool_hashes = set(pool["frame0_pixel_sha"]) | set(pool["frame15_pixel_sha"])
+                self.assertEqual(len(pilot_hashes & pool_hashes), 0)
+                dup_rows = all_excl[(all_excl["track_id"] == other_tid) & (all_excl["reason"] == "duplicate_of_pilot_image")]
+                self.assertEqual(len(dup_rows), 1)
+
+    def test_review_pilot_replay_row_order_alignment_and_tamper_rejection(self):
+        from voi.proposal_pipeline import make_proposal_config, run_pilot_clean_replay
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            old_out = Path(d) / "old_run"
+            _write_synthetic_gtsrb(root, classes=(0, 1), tracks_per_class=8, size=16)
+
+            base_cfg = {
+                "seeds": [17], "split_seed": 17, "dev_fit_fraction": 0.15, "dev_cal_fraction": 0.15,
+                "eval_fraction": 0.20, "train_val_fraction": 0.25, "image_size": 16, "crop": "full_frame",
+                "normalize_mean": [0.485, 0.456, 0.406], "normalize_std": [0.229, 0.224, 0.225],
+                "fusion": "mean_logits", "fusion_modes": ["mean"], "primary_fusion": "mean",
+                "tau_grid": [1.0], "tau_tune_scope": "always_both", "early_stop_oracle": False,
+                "include_legacy_policies": False, "corruption_version": "pil-v2", "gaussian_radius": 1.6,
+                "motion_width": 5, "epochs": 1, "early_stopping_patience": 1, "batch_size": 4,
+                "learning_rate": 0.0003, "weight_decay": 0.0001, "amp": False, "imagenet": False,
+                "folds": 2, "ridge_alpha": 1.0, "alpha_grid": [0.1, 1.0], "cost_per_ms": 0.001,
+                "lambda_grid": [0.001], "acquire_budget": 0.10, "defer_budget": 0.10,
+                "sensitivity_budgets": [0.10], "local_contrast_window": 3, "bootstrap_samples": 10,
+                "profile_tracks": 2, "cal_timing_repeats": 1, "online_warmup": 1, "hours": 1,
+                "report_reserve_hours": 0.1, "optional_throughput": False,
+            }
+            cfg_p = Path(d) / "base.yaml"
+            cfg_p.write_text(yaml.safe_dump(base_cfg), encoding="utf-8")
+            run(data=root, out=old_out, config=cfg_p, device="cpu")
+
+            prop_cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+            prop_cfg["image_size"] = 16
+
+            # 1) Replay with original manifest row order.
+            out_orig = Path(d) / "replay_orig"
+            res_orig = run_pilot_clean_replay(root, prop_cfg, out_orig, old_results_dir=old_out)
+            self.assertEqual(res_orig["status"], "completed")
+            self.assertEqual(res_orig["source_mode"], "reused_historical_logits")
+
+            # 2) Replay with reversed external pilot_manifest.csv rows while old_results is intact:
+            # must realign logits by track_id and match original pilot_clean_k26.csv identically.
+            old_man = pd.read_csv(old_out / "manifest.csv", dtype={"track_id": str})
+            rev_man_path = Path(d) / "reversed_pilot_manifest.csv"
+            old_man.iloc[::-1].reset_index(drop=True).to_csv(rev_man_path, index=False)
+            out_rev = Path(d) / "replay_rev"
+            res_rev = run_pilot_clean_replay(
+                root, prop_cfg, out_rev, old_results_dir=old_out, pilot_manifest_path=rev_man_path
+            )
+            self.assertEqual(res_rev["status"], "completed")
+            self.assertEqual(res_rev["source_mode"], "reused_historical_logits")
+            pd.testing.assert_frame_equal(
+                pd.read_csv(out_orig / "pilot_replay/pilot_clean_k26.csv"),
+                pd.read_csv(out_rev / "pilot_replay/pilot_clean_k26.csv"),
+            )
+
+            # 3) If old_results/manifest.csv itself is shuffled (checksum mismatch vs provenance.json),
+            # cache MUST be strictly rejected rather than silently pairing wrong logits.
+            old_man.iloc[::-1].reset_index(drop=True).to_csv(old_out / "manifest.csv", index=False)
+            out_tamper = Path(d) / "replay_tamper"
+            res_tamper = run_pilot_clean_replay(root, prop_cfg, out_tamper, old_results_dir=old_out)
+            self.assertEqual(res_tamper["status"], "pilot_artifacts_unavailable")
+            self.assertIn("mismatch", res_tamper["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

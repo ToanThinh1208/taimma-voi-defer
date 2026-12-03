@@ -28,6 +28,7 @@ from .benchmark_pipeline import runtime_metadata, save_json
 from .data import (
     COLUMNS,
     ROI_SOURCE_GT,
+    _build_inventory_outputs,
     anonymous_tie_key,
     build_proposal_manifest,
     dataset_root,
@@ -37,6 +38,7 @@ from .data import (
     inventory_tracks,
     manifest as legacy_manifest,
     roi_crop_correlation,
+    scan_tracks_pre_dedup,
 )
 from .fixed_budget import (
     budget_k,
@@ -368,37 +370,63 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
     p_cfg = cfg["proposal"]
     out_dir = Path(ctx["out_dir"])
     data_root = Path(ctx["data_root"])
+    expected_pilot_count = int(p_cfg.get("expected_pilot_count", 261))
+    is_full_strict = (cfg["run_mode"] == "full") and (not bool(p_cfg.get("allow_unverified_pilot", False)))
 
-    valid_df, exclusions_df, class_counts_df, inv_summary = inventory_tracks(data_root, cfg)
+    pre_dedup_df, pre_excl_df, scan_meta = scan_tracks_pre_dedup(data_root, cfg)
     pilot_info = identify_pilot_tracks(
         data_root,
         cfg,
         pilot_manifest_path=ctx.get("pilot_manifest_path"),
         expected_pilot_sha=ctx.get("pilot_ids_sha"),
-        expected_pilot_count=int(p_cfg.get("expected_pilot_count", 261)),
+        expected_pilot_count=expected_pilot_count,
+        pre_dedup_df=pre_dedup_df,
+        old_results_dir=ctx.get("old_results_dir"),
+        require_expected_count=is_full_strict,
     )
-    if cfg["run_mode"] == "full" and not pilot_info["verified"] and not p_cfg.get("allow_unverified_pilot", False):
+    if is_full_strict and (
+        not pilot_info["verified"]
+        or pilot_info["n_pilot"] != expected_pilot_count
+        or not pilot_info["matches_expected_count"]
+    ):
         raise ValueError(
-            "Full mode requires verified historical pilot exclusion list (261 tracks via --pilot-manifest or --pilot-ids-sha). "
-            "Refusing to run full evaluation without verified pilot exclusion."
+            f"Full mode requires verified historical pilot exclusion list of exact count {expected_pilot_count}; "
+            f"got verified={pilot_info['verified']}, n_pilot={pilot_info['n_pilot']}."
         )
 
     manifest_df, all_exclusions_df, rare_df, split_summary = build_proposal_manifest(
-        valid_df,
+        pre_dedup_df,
         pilot_info,
         cfg,
-        exclusions_df=exclusions_df,
+        exclusions_df=pre_excl_df,
+        pre_dedup_df=pre_dedup_df,
     )
+    # Build inventory summary & per-class counts consistently after pilot-first deduplication.
+    pilot_rows_in_inv = pre_dedup_df[pre_dedup_df["track_id"].astype(str).isin(set(pilot_info.get("pilot_ids", [])))]
+    valid_after_pilot_dedup = pd.concat(
+        [pilot_rows_in_inv, manifest_df[pre_dedup_df.columns]], ignore_index=True
+    ).drop_duplicates(subset=["track_id"])
+    _, _, class_counts_df, inv_summary = _build_inventory_outputs(
+        valid_after_pilot_dedup, all_exclusions_df.to_dict("records"), scan_meta
+    )
+    pool_cls_counts = manifest_df.groupby("class_id")["track_id"].nunique().to_dict() if not manifest_df.empty else {}
+    class_counts_df["pool_tracks"] = class_counts_df["class_id"].map(lambda c: int(pool_cls_counts.get(int(c), 0)))
     inv_summary.update(split_summary)
-    inv_summary["pilot_info"] = {k: v for k, v in pilot_info.items() if k != "pilot_ids"}
+    inv_summary["pilot_info"] = {
+        k: v for k, v in pilot_info.items() if k not in ("pilot_ids", "pilot_pixel_hashes", "pilot_inventory_records")
+    }
 
     write_table(manifest_df, out_dir / "manifest.csv")
     write_table(all_exclusions_df, out_dir / "inventory_exclusions.csv")
     write_table(class_counts_df, out_dir / "inventory_class_counts.csv")
     write_table(rare_df, out_dir / "rare_class_exceptions.csv")
-    pd.DataFrame({"track_id": pilot_info.get("pilot_ids", [])}).to_csv(
-        out_dir / "pilot_excluded_ids.csv", index=False
-    )
+    pilot_audit_recs = pilot_info.get("pilot_inventory_records") or []
+    if pilot_audit_recs:
+        pd.DataFrame(pilot_audit_recs).to_csv(out_dir / "pilot_excluded_ids.csv", index=False)
+    else:
+        pd.DataFrame({"track_id": pilot_info.get("pilot_ids", [])}).to_csv(
+            out_dir / "pilot_excluded_ids.csv", index=False
+        )
     save_json(out_dir / "inventory_summary.json", _to_builtin(inv_summary))
 
     manifest_sha = digest(manifest_df.to_dict("records"))
@@ -415,6 +443,7 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
         "tie_map_sha": tie_map_sha,
         "pilot_ids_sha": pilot_info.get("pilot_ids_sha"),
         "pilot_verified": bool(pilot_info.get("verified")),
+        "n_pilot_excluded": int(pilot_info.get("n_pilot", 0)),
         "outer_folds": int(p_cfg["outer_folds"]),
         "primary_seed": int(p_cfg["primary_seed"]),
         "tie_break_seed": int(p_cfg["tie_break_seed"]),
@@ -458,9 +487,8 @@ def _load_pilot_clean_logits(
     checkpoints_dir: Path | None,
     device: torch.device,
 ) -> tuple[dict | None, str]:
-    """Load verified historical clean F0/F15 logits for pilot replay without touching new fold dirs."""
+    """Load verified historical clean F0/F15 logits aligned strictly by track_id."""
     seed = int(cfg["proposal"]["primary_seed"])
-    n_rows = len(pilot_table)
     if old_results_dir is not None and (old_results_dir / "provenance.json").is_file() and (old_results_dir / "protocol.json").is_file():
         old_prov = json.loads((old_results_dir / "provenance.json").read_text(encoding="utf-8"))
         old_proto = json.loads((old_results_dir / "protocol.json").read_text(encoding="utf-8"))
@@ -469,6 +497,42 @@ def _load_pilot_clean_logits(
             if k in old_cfg and old_cfg[k] != cfg.get(k):
                 return None, f"preprocessing_mismatch_{k}"
 
+        old_man_path = old_results_dir / "manifest.csv"
+        if not old_man_path.is_file():
+            return None, "missing_historical_manifest"
+        old_man = pd.read_csv(old_man_path, dtype={"track_id": str})
+        if not set(COLUMNS).issubset(old_man.columns):
+            return None, "invalid_historical_manifest_columns"
+        old_man_sha = digest(old_man[COLUMNS].to_dict("records"))
+        if not old_prov.get("manifest_sha") or old_man_sha != old_prov["manifest_sha"]:
+            return None, "historical_manifest_sha_mismatch"
+
+        if pilot_table["track_id"].duplicated().any() or old_man["track_id"].duplicated().any():
+            return None, "duplicate_track_id_in_pilot_manifest"
+        if len(pilot_table) != len(old_man) or set(pilot_table["track_id"].astype(str)) != set(old_man["track_id"].astype(str)):
+            return None, "pilot_manifest_membership_mismatch"
+
+        curr_sha = digest(pilot_table[COLUMNS].to_dict("records"))
+        if curr_sha == old_prov["manifest_sha"]:
+            reindex_pos = None
+        else:
+            old_aligned = old_man.set_index("track_id").reindex(pilot_table["track_id"].astype(str))
+            for col in ("class_id", "frame0", "frame15", "split"):
+                if not old_aligned[col].astype(str).reset_index(drop=True).equals(
+                    pilot_table[col].astype(str).reset_index(drop=True)
+                ):
+                    return None, f"pilot_manifest_column_mismatch_{col}"
+            if not np.allclose(
+                old_aligned["log_roi_area"].astype(float).to_numpy(),
+                pilot_table["log_roi_area"].astype(float).to_numpy(),
+                rtol=1e-6,
+                atol=1e-9,
+            ):
+                return None, "pilot_manifest_column_mismatch_log_roi_area"
+            old_pos = {tid: idx for idx, tid in enumerate(old_man["track_id"].astype(str))}
+            reindex_pos = np.asarray([old_pos[tid] for tid in pilot_table["track_id"].astype(str)], dtype=np.int64)
+
+        n_old = len(old_man)
         old_ckpt_info = old_prov.get("checkpoints", {}).get(str(seed), {})
         old_ckpt_sha = old_ckpt_info.get("sha256")
         if old_ckpt_sha:
@@ -491,15 +555,16 @@ def _load_pilot_clean_logits(
                     ok = False
                     break
                 with np.load(npz_p, allow_pickle=False) as d:
-                    if str(d["key"]) != k_hex or d["logits"].shape != (n_rows, 43):
+                    if str(d["key"]) != k_hex or d["logits"].shape != (n_old, 43):
                         ok = False
                         break
-                    out_cache[(frame, "clean")] = np.asarray(d["logits"], dtype=np.float32)
+                    arr = np.asarray(d["logits"], dtype=np.float32)
+                    out_cache[(frame, "clean")] = arr if reindex_pos is None else arr[reindex_pos]
             if ok:
                 return out_cache, "reused_historical_logits"
 
         # Try regenerating from verified historical checkpoint on a single device.
-        split_sha = digest(pilot_table[COLUMNS].to_dict("records"))
+        split_sha = old_prov["manifest_sha"]
         from .backbone import Frames, checkpoint_meta
         from torch.utils.data import DataLoader
 
@@ -556,9 +621,9 @@ def run_pilot_clean_replay(
         save_json(pilot_dir / "pilot_status.json", status)
         return status
 
-    # Attach original image crop area from inventory when available.
-    valid_df, _, _, _ = inventory_tracks(data_root, cfg)
-    crop_lookup = valid_df.set_index("track_id")["log_crop_area"].to_dict() if not valid_df.empty else {}
+    # Attach original image crop area from pre-dedup inventory when available.
+    pre_df, _, _ = scan_tracks_pre_dedup(data_root, cfg)
+    crop_lookup = pre_df.set_index("track_id")["log_crop_area"].to_dict() if not pre_df.empty else {}
     pilot_man["log_crop_area"] = [
         float(crop_lookup.get(tid, np.log(float(cfg["image_size"]) ** 2)))
         for tid in pilot_man["track_id"].astype(str)

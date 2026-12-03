@@ -183,11 +183,46 @@ def roi_crop_correlation(df: pd.DataFrame, subset_name: str) -> dict:
     }
 
 
-def inventory_tracks(root: Path, cfg: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
-    """Inventory all tracks in Train.csv without aborting on missing/invalid entries.
+def _build_inventory_outputs(
+    kept_df: pd.DataFrame,
+    exclusions: list[dict],
+    scan_meta: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    excl_cols = ["track_id", "class_id", "reason", "category", "detail"]
+    exclusions_df = pd.DataFrame(exclusions, columns=excl_cols)
 
-    Returns (valid_df, exclusions_df, class_counts_df, summary_dict).
-    """
+    raw_class_tracks = scan_meta["raw_class_tracks"]
+    valid_class_counts = kept_df.groupby("class_id")["track_id"].nunique().to_dict() if not kept_df.empty else {}
+    all_classes = sorted(set(raw_class_tracks) | set(valid_class_counts))
+    cls_rows = []
+    for cls in all_classes:
+        raw_n = len(raw_class_tracks.get(cls, set()))
+        val_n = int(valid_class_counts.get(cls, 0))
+        cls_rows.append({
+            "class_id": int(cls),
+            "raw_tracks": int(raw_n),
+            "valid_tracks": val_n,
+            "excluded_tracks": int(max(0, raw_n - val_n)),
+        })
+    class_counts_df = pd.DataFrame(cls_rows, columns=["class_id", "raw_tracks", "valid_tracks", "excluded_tracks"])
+
+    by_category = exclusions_df["category"].value_counts().to_dict() if not exclusions_df.empty else {}
+    by_reason = exclusions_df["reason"].value_counts().to_dict() if not exclusions_df.empty else {}
+    summary = {
+        "train_csv_rows": int(scan_meta["train_csv_rows"]),
+        "train_csv_sha256": str(scan_meta["train_csv_sha256"]),
+        "raw_unique_tracks": int(sum(len(v) for v in raw_class_tracks.values())),
+        "valid_tracks": int(len(kept_df)),
+        "excluded_events": int(len(exclusions_df)),
+        "excluded_by_category": {str(k): int(v) for k, v in sorted(by_category.items())},
+        "excluded_by_reason": {str(k): int(v) for k, v in sorted(by_reason.items())},
+        "roi_crop_corr_all_valid": roi_crop_correlation(kept_df, "all_valid"),
+    }
+    return kept_df.reset_index(drop=True), exclusions_df.reset_index(drop=True), class_counts_df, summary
+
+
+def scan_tracks_pre_dedup(root: Path, cfg: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Scan all Train.csv tracks and compute pixel hashes BEFORE image deduplication."""
     del cfg  # Reserved for future preprocessing checks; inventory inspects raw CSV/images.
     root = Path(root)
     csv_path = root / "Train.csv"
@@ -328,10 +363,33 @@ def inventory_tracks(root: Path, cfg: dict | None = None) -> tuple[pd.DataFrame,
             "frame15_pixel_sha": sha15,
         })
 
+    valid_cols = [
+        "class_id", "track_id", "frame0", "frame15", "log_roi_area", "roi_source",
+        "frame0_width", "frame0_height", "log_crop_area", "frame0_pixel_sha", "frame15_pixel_sha",
+    ]
+    pre_dedup_df = pd.DataFrame(candidate_rows, columns=valid_cols)
+    excl_cols = ["track_id", "class_id", "reason", "category", "detail"]
+    pre_exclusions_df = pd.DataFrame(exclusions, columns=excl_cols)
+    scan_meta = {
+        "train_csv_rows": int(len(source)),
+        "train_csv_sha256": file_hash(csv_path),
+        "raw_class_tracks": raw_class_tracks,
+    }
+    return pre_dedup_df.reset_index(drop=True), pre_exclusions_df.reset_index(drop=True), scan_meta
+
+
+def inventory_tracks(root: Path, cfg: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Inventory all tracks in Train.csv without aborting on missing/invalid entries.
+
+    Returns (valid_df, exclusions_df, class_counts_df, summary_dict).
+    """
+    pre_dedup_df, pre_excl_df, scan_meta = scan_tracks_pre_dedup(root, cfg)
+    exclusions = pre_excl_df.to_dict("records")
+
     # Deduplicate image pixel content across tracks in deterministic track_id order.
     seen_pixel_hashes: dict[str, str] = {}
     kept_rows = []
-    for row in candidate_rows:
+    for row in pre_dedup_df.to_dict("records"):
         dup_of = seen_pixel_hashes.get(row["frame0_pixel_sha"]) or seen_pixel_hashes.get(row["frame15_pixel_sha"])
         if dup_of is not None:
             exclusions.append({
@@ -346,41 +404,8 @@ def inventory_tracks(root: Path, cfg: dict | None = None) -> tuple[pd.DataFrame,
         seen_pixel_hashes[row["frame15_pixel_sha"]] = row["track_id"]
         kept_rows.append(row)
 
-    valid_cols = [
-        "class_id", "track_id", "frame0", "frame15", "log_roi_area", "roi_source",
-        "frame0_width", "frame0_height", "log_crop_area", "frame0_pixel_sha", "frame15_pixel_sha",
-    ]
-    valid_df = pd.DataFrame(kept_rows, columns=valid_cols)
-    excl_cols = ["track_id", "class_id", "reason", "category", "detail"]
-    exclusions_df = pd.DataFrame(exclusions, columns=excl_cols)
-
-    valid_class_counts = valid_df.groupby("class_id")["track_id"].nunique().to_dict() if not valid_df.empty else {}
-    all_classes = sorted(set(raw_class_tracks) | set(valid_class_counts))
-    cls_rows = []
-    for cls in all_classes:
-        raw_n = len(raw_class_tracks.get(cls, set()))
-        val_n = int(valid_class_counts.get(cls, 0))
-        cls_rows.append({
-            "class_id": int(cls),
-            "raw_tracks": int(raw_n),
-            "valid_tracks": val_n,
-            "excluded_tracks": int(max(0, raw_n - val_n)),
-        })
-    class_counts_df = pd.DataFrame(cls_rows, columns=["class_id", "raw_tracks", "valid_tracks", "excluded_tracks"])
-
-    by_category = exclusions_df["category"].value_counts().to_dict() if not exclusions_df.empty else {}
-    by_reason = exclusions_df["reason"].value_counts().to_dict() if not exclusions_df.empty else {}
-    summary = {
-        "train_csv_rows": int(len(source)),
-        "train_csv_sha256": file_hash(csv_path),
-        "raw_unique_tracks": int(sum(len(v) for v in raw_class_tracks.values())),
-        "valid_tracks": int(len(valid_df)),
-        "excluded_events": int(len(exclusions_df)),
-        "excluded_by_category": {str(k): int(v) for k, v in sorted(by_category.items())},
-        "excluded_by_reason": {str(k): int(v) for k, v in sorted(by_reason.items())},
-        "roi_crop_corr_all_valid": roi_crop_correlation(valid_df, "all_valid"),
-    }
-    return valid_df.reset_index(drop=True), exclusions_df.reset_index(drop=True), class_counts_df, summary
+    kept_df = pd.DataFrame(kept_rows, columns=pre_dedup_df.columns)
+    return _build_inventory_outputs(kept_df, exclusions, scan_meta)
 
 
 def identify_pilot_tracks(
@@ -389,9 +414,17 @@ def identify_pilot_tracks(
     pilot_manifest_path=None,
     expected_pilot_sha: str | None = None,
     expected_pilot_count: int = 261,
+    pre_dedup_df: pd.DataFrame | None = None,
+    old_results_dir=None,
+    require_expected_count: bool = False,
 ) -> dict:
-    """Identify the historical pilot split=eval track IDs from manifest or verified reconstruction."""
+    """Identify and strictly verify the historical pilot split=eval track IDs."""
     root = Path(root)
+    pilot_ids: list[str] = []
+    source_tag = "none"
+    status_tag = "unverified_missing_pilot_list"
+    manifest_path_str: str | None = None
+
     if pilot_manifest_path:
         p_path = Path(pilot_manifest_path)
         if not p_path.is_file():
@@ -399,28 +432,62 @@ def identify_pilot_tracks(
         old_df = pd.read_csv(p_path, dtype={"track_id": str})
         if "split" not in old_df.columns or "track_id" not in old_df.columns:
             raise ValueError(f"Historical manifest {p_path} must contain 'track_id' and 'split' columns")
-        eval_df = old_df[old_df["split"].astype(str) == "eval"].copy()
-        if eval_df["track_id"].duplicated().any():
+        if old_df["track_id"].duplicated().any():
             raise ValueError(f"Duplicate track_id in historical pilot manifest {p_path}")
+        eval_df = old_df[old_df["split"].astype(str) == "eval"].copy()
+        if len(eval_df) == 0:
+            raise ValueError(f"Historical pilot manifest {p_path} contains 0 split=eval tracks")
         pilot_ids = sorted(eval_df["track_id"].astype(str).tolist())
+        if require_expected_count and len(pilot_ids) != int(expected_pilot_count):
+            raise ValueError(
+                f"Expected exactly {int(expected_pilot_count)} unique pilot eval tracks in {p_path}, "
+                f"got {len(pilot_ids)}"
+            )
         pilot_sha = digest(pilot_ids)
         if expected_pilot_sha and pilot_sha != expected_pilot_sha:
             raise ValueError(
                 f"Historical pilot manifest checksum mismatch: got {pilot_sha}, expected {expected_pilot_sha}"
             )
-        return {
-            "verified": True,
-            "source": "historical_manifest",
-            "status": "verified_historical_manifest",
-            "manifest_path": str(p_path),
-            "pilot_ids": pilot_ids,
-            "n_pilot": int(len(pilot_ids)),
-            "pilot_ids_sha": pilot_sha,
-            "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
-            "warning": None,
-        }
 
-    if expected_pilot_sha:
+        if old_results_dir is not None:
+            old_dir = Path(old_results_dir)
+            prov_p = old_dir / "provenance.json"
+            if prov_p.is_file() and set(COLUMNS).issubset(old_df.columns):
+                old_prov = json.loads(prov_p.read_text(encoding="utf-8"))
+                if old_prov.get("manifest_sha") and digest(old_df[COLUMNS].to_dict("records")) != old_prov["manifest_sha"]:
+                    raise ValueError(
+                        f"Historical pilot manifest {p_path} does not match {prov_p} manifest_sha"
+                    )
+            old_man_p = old_dir / "manifest.csv"
+            if old_man_p.is_file():
+                ref_df = pd.read_csv(old_man_p, dtype={"track_id": str})
+                ref_ids = sorted(ref_df[ref_df["split"].astype(str) == "eval"]["track_id"].astype(str).tolist())
+                if ref_ids != pilot_ids:
+                    raise ValueError(f"Pilot eval IDs in {p_path} differ from {old_man_p}")
+
+        if pre_dedup_df is not None:
+            pre_idx = pre_dedup_df.set_index("track_id")
+            missing_in_inv = [tid for tid in pilot_ids if tid not in pre_idx.index]
+            if missing_in_inv:
+                raise ValueError(
+                    f"Historical pilot manifest contains {len(missing_in_inv)} track(s) absent from Train.csv "
+                    f"(e.g. {missing_in_inv[:3]})"
+                )
+            for row in eval_df.itertuples(index=False):
+                tid = str(row.track_id)
+                inv_row = pre_idx.loc[tid]
+                if hasattr(row, "class_id") and int(row.class_id) != int(inv_row["class_id"]):
+                    raise ValueError(f"Pilot track {tid} class_id mismatch with Train.csv")
+                if hasattr(row, "frame0") and str(row.frame0) != str(inv_row["frame0"]):
+                    raise ValueError(f"Pilot track {tid} frame0 path mismatch with Train.csv")
+                if hasattr(row, "frame15") and str(row.frame15) != str(inv_row["frame15"]):
+                    raise ValueError(f"Pilot track {tid} frame15 path mismatch with Train.csv")
+
+        source_tag = "historical_manifest"
+        status_tag = "verified_historical_manifest"
+        manifest_path_str = str(p_path)
+
+    elif expected_pilot_sha:
         legacy_cfg = {
             "split_seed": int(cfg.get("split_seed", 17)),
             "dev_fit_fraction": float(cfg.get("dev_fit_fraction", 0.15)),
@@ -429,37 +496,73 @@ def identify_pilot_tracks(
         }
         reconstructed = manifest(root, legacy_cfg, previous=None)
         pilot_ids = sorted(reconstructed[reconstructed["split"].eq("eval")]["track_id"].astype(str).tolist())
+        if len(pilot_ids) == 0:
+            raise ValueError("Reconstructed historical manifest contains 0 split=eval tracks")
+        if require_expected_count and len(pilot_ids) != int(expected_pilot_count):
+            raise ValueError(
+                f"Expected exactly {int(expected_pilot_count)} unique reconstructed pilot tracks, got {len(pilot_ids)}"
+            )
         pilot_sha = digest(pilot_ids)
         if pilot_sha != expected_pilot_sha:
             raise ValueError(
                 "Reconstructed historical split=eval checksum does not match expected_pilot_sha: "
                 f"got {pilot_sha}, expected {expected_pilot_sha}"
             )
+        source_tag = "reconstructed_and_verified"
+        status_tag = "verified_reconstructed"
+
+    else:
         return {
-            "verified": True,
-            "source": "reconstructed_and_verified",
-            "status": "verified_reconstructed",
+            "verified": False,
+            "source": "none",
+            "status": "unverified_missing_pilot_list",
             "manifest_path": None,
-            "pilot_ids": pilot_ids,
-            "n_pilot": int(len(pilot_ids)),
-            "pilot_ids_sha": pilot_sha,
-            "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
-            "warning": None,
+            "pilot_ids": [],
+            "pilot_pixel_hashes": [],
+            "pilot_inventory_records": [],
+            "n_pilot": 0,
+            "pilot_ids_sha": None,
+            "matches_expected_count": False,
+            "warning": (
+                "Missing historical pilot manifest or verified checksum; cannot silently re-select 261 tracks. "
+                "Full mode requires verified historical pilot exclusion list."
+            ),
         }
 
+    pilot_pixel_hashes: list[str] = []
+    pilot_inventory_records: list[dict] = []
+    if pre_dedup_df is not None and not pre_dedup_df.empty:
+        pre_pilot = pre_dedup_df[pre_dedup_df["track_id"].astype(str).isin(set(pilot_ids))].sort_values("track_id")
+        if len(pre_pilot) != len(pilot_ids):
+            missing = sorted(set(pilot_ids) - set(pre_pilot["track_id"].astype(str)))
+            raise ValueError(f"Pilot tracks missing from pre-dedup inventory: {missing[:5]}")
+        pilot_pixel_hashes = sorted(
+            set(pre_pilot["frame0_pixel_sha"].tolist()) | set(pre_pilot["frame15_pixel_sha"].tolist())
+        )
+        for r in pre_pilot.itertuples(index=False):
+            pilot_inventory_records.append({
+                "track_id": str(r.track_id),
+                "class_id": int(r.class_id),
+                "frame0": str(r.frame0),
+                "frame15": str(r.frame15),
+                "frame0_pixel_sha": str(r.frame0_pixel_sha),
+                "frame15_pixel_sha": str(r.frame15_pixel_sha),
+                "in_pre_dedup_inventory": True,
+                "source": source_tag,
+            })
+
     return {
-        "verified": False,
-        "source": "none",
-        "status": "unverified_missing_pilot_list",
-        "manifest_path": None,
-        "pilot_ids": [],
-        "n_pilot": 0,
-        "pilot_ids_sha": None,
-        "matches_expected_count": False,
-        "warning": (
-            "Missing historical pilot manifest or verified checksum; cannot silently re-select 261 tracks. "
-            "Full mode requires verified historical pilot exclusion list."
-        ),
+        "verified": True,
+        "source": source_tag,
+        "status": status_tag,
+        "manifest_path": manifest_path_str,
+        "pilot_ids": pilot_ids,
+        "pilot_pixel_hashes": pilot_pixel_hashes,
+        "pilot_inventory_records": pilot_inventory_records,
+        "n_pilot": int(len(pilot_ids)),
+        "pilot_ids_sha": digest(pilot_ids),
+        "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
+        "warning": None,
     }
 
 
@@ -510,20 +613,29 @@ def build_proposal_manifest(
     pilot_info: dict,
     cfg: dict,
     exclusions_df: pd.DataFrame | None = None,
+    pre_dedup_df: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
-    """Exclude historical pilot tracks, assign anonymous tie keys, and lock 3-fold outer splits."""
+    """Exclude historical pilot tracks & their pixel copies before dedup, then lock 3-fold outer splits."""
     p_cfg = cfg.get("proposal", cfg)
     outer_folds = int(p_cfg.get("outer_folds", 3))
     primary_seed = int(p_cfg.get("primary_seed", cfg.get("split_seed", 17)))
     tie_seed = int(p_cfg.get("tie_break_seed", 202604))
 
+    source_df = pre_dedup_df if pre_dedup_df is not None else valid_df
     excl_rows = [] if exclusions_df is None else exclusions_df.to_dict("records")
     pilot_set = set(str(t) for t in pilot_info.get("pilot_ids", []))
-    pilot_rows = valid_df[valid_df["track_id"].astype(str).isin(pilot_set)].copy()
-    pilot_pixel_hashes = set(pilot_rows["frame0_pixel_sha"].tolist()) | set(pilot_rows["frame15_pixel_sha"].tolist())
+    pilot_rows = source_df[source_df["track_id"].astype(str).isin(pilot_set)].copy()
+    pilot_pixel_hashes = (
+        set(pilot_rows["frame0_pixel_sha"].tolist())
+        | set(pilot_rows["frame15_pixel_sha"].tolist())
+        | set(pilot_info.get("pilot_pixel_hashes", []))
+    )
 
-    keep_mask = []
-    for row in valid_df.itertuples(index=False):
+    # 1) Exclude pilot tracks & any track sharing an image hash with pilot BEFORE deduplication.
+    # 2) Deduplicate remaining non-pilot tracks in deterministic track_id order.
+    seen_non_pilot_hashes: dict[str, str] = {}
+    kept_rows = []
+    for row in source_df.sort_values("track_id").itertuples(index=False):
         tid = str(row.track_id)
         if tid in pilot_set:
             excl_rows.append({
@@ -533,8 +645,8 @@ def build_proposal_manifest(
                 "category": "pilot_exclusion",
                 "detail": str(pilot_info.get("source", "pilot")),
             })
-            keep_mask.append(False)
-        elif row.frame0_pixel_sha in pilot_pixel_hashes or row.frame15_pixel_sha in pilot_pixel_hashes:
+            continue
+        if row.frame0_pixel_sha in pilot_pixel_hashes or row.frame15_pixel_sha in pilot_pixel_hashes:
             excl_rows.append({
                 "track_id": tid,
                 "class_id": int(row.class_id),
@@ -542,11 +654,22 @@ def build_proposal_manifest(
                 "category": "duplicate_image_content",
                 "detail": "pixel hash matches historical pilot track",
             })
-            keep_mask.append(False)
-        else:
-            keep_mask.append(True)
+            continue
+        dup_of = seen_non_pilot_hashes.get(row.frame0_pixel_sha) or seen_non_pilot_hashes.get(row.frame15_pixel_sha)
+        if dup_of is not None:
+            excl_rows.append({
+                "track_id": tid,
+                "class_id": int(row.class_id),
+                "reason": "duplicate_image_content",
+                "category": "duplicate_image_content",
+                "detail": f"duplicates={dup_of}",
+            })
+            continue
+        seen_non_pilot_hashes[row.frame0_pixel_sha] = tid
+        seen_non_pilot_hashes[row.frame15_pixel_sha] = tid
+        kept_rows.append(row._asdict())
 
-    pool = valid_df[np.asarray(keep_mask, dtype=bool)].sort_values("track_id").reset_index(drop=True)
+    pool = pd.DataFrame(kept_rows, columns=source_df.columns).sort_values("track_id").reset_index(drop=True)
     if pool.empty:
         raise ValueError("Proposal track pool is empty after excluding pilot tracks")
 
@@ -597,6 +720,9 @@ def build_proposal_manifest(
     # Strict acceptance checks on leakage and disjointness.
     if not set(pool["track_id"].astype(str)).isdisjoint(pilot_set):
         raise AssertionError("Pilot track leaked into proposal pool")
+    pool_pixel_hashes = set(pool["frame0_pixel_sha"].tolist()) | set(pool["frame15_pixel_sha"].tolist())
+    if len(pool_pixel_hashes & pilot_pixel_hashes) != 0:
+        raise AssertionError("Pilot image pixel hash leaked into proposal pool")
     test_counts = sum((pool[f"fold_{f}_role"] == "test").astype(int) for f in range(outer_folds))
     if not np.all(test_counts == 1):
         raise AssertionError("Each proposal track must belong to test in exactly one fold")
