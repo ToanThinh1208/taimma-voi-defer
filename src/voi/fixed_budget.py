@@ -516,6 +516,7 @@ def compare_router_pair_fixed_budget(
             group_col: int(grp_val),
             "n_tracks": int(n),
             "k": int(k_int),
+            "both_selected": int((m_a & m_b).sum()),
             "only_a": int(only_a.sum()),
             "only_b": int(only_b.sum()),
             "only_a_fixed": int(np.sum(only_a & (gain == 1))),
@@ -566,6 +567,310 @@ def compare_router_pair_fixed_budget(
         )),
         "per_fold": per_fold,
     }
+
+
+def _clean_int_or_float(val: float):
+    fval = float(val)
+    if abs(fval - round(fval)) <= 1e-9:
+        return int(round(fval))
+    return fval
+
+
+def build_rq1_fold_contrasts(
+    fixed_clean_df: pd.DataFrame,
+    budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Build per-fold and pooled net-gain contrasts for Margin, Confidence, g0, and g1_roi."""
+    if fixed_clean_df.empty:
+        raise ValueError("fixed_clean_df is empty")
+    sub = fixed_clean_df.copy()
+    if "condition" in sub.columns:
+        sub = sub[sub["condition"].astype(str) == str(condition)]
+    if "budget" in sub.columns:
+        sub = sub[np.isclose(sub["budget"].astype(float), float(budget), atol=1e-9)]
+    if sub.empty:
+        raise ValueError(f"No rows in fixed_clean_df for condition={condition!r}, budget={budget}")
+    if group_col not in sub.columns:
+        raise ValueError(f"Missing group_col={group_col!r} in fixed_clean_df")
+
+    req_routers = ("margin", "confidence", "g0", "g1_roi")
+    rows = []
+    acc_correct_sum = {r: 0.0 for r in req_routers}
+    net_sum = {r: 0.0 for r in req_routers}
+    total_n = 0
+    total_k = 0
+
+    for grp_val, grp_df in sub.groupby(group_col, sort=True):
+        present = set(grp_df["router"].astype(str))
+        missing = [r for r in req_routers if r not in present]
+        if missing:
+            raise ValueError(f"Missing routers {missing} in {group_col}={grp_val}")
+
+        by_r = {}
+        for r in req_routers:
+            r_rows = grp_df[grp_df["router"].astype(str) == r]
+            if len(r_rows) != 1:
+                raise ValueError(f"Expected 1 row for router={r!r} in {group_col}={grp_val}, got {len(r_rows)}")
+            by_r[r] = r_rows.iloc[0]
+
+        n_vals = {int(by_r[r]["n_tracks"]) for r in req_routers}
+        k_vals = {int(by_r[r]["k"]) for r in req_routers}
+        if len(n_vals) != 1 or len(k_vals) != 1:
+            raise AssertionError(f"Inconsistent n_tracks or k across routers in {group_col}={grp_val}: n={n_vals}, k={k_vals}")
+
+        n_tracks = next(iter(n_vals))
+        k_int = next(iter(k_vals))
+        total_n += n_tracks
+        total_k += k_int
+
+        nets = {r: float(by_r[r]["net_correct_gain"]) for r in req_routers}
+        accs = {r: float(by_r[r]["accuracy"]) for r in req_routers}
+        for r in req_routers:
+            net_sum[r] += nets[r]
+            acc_correct_sum[r] += accs[r] * float(n_tracks)
+
+        roi_minus_margin = nets["g1_roi"] - nets["margin"]
+        roi_minus_g0 = nets["g1_roi"] - nets["g0"]
+        rows.append({
+            group_col: str(int(grp_val)) if isinstance(grp_val, (int, np.integer)) else str(grp_val),
+            "n_tracks": int(n_tracks),
+            "k": int(k_int),
+            "margin_net_gain": _clean_int_or_float(nets["margin"]),
+            "confidence_net_gain": _clean_int_or_float(nets["confidence"]),
+            "g0_net_gain": _clean_int_or_float(nets["g0"]),
+            "g1_roi_net_gain": _clean_int_or_float(nets["g1_roi"]),
+            "roi_minus_margin_net_gain": _clean_int_or_float(roi_minus_margin),
+            "roi_minus_g0_net_gain": _clean_int_or_float(roi_minus_g0),
+            "margin_acc_pct": 100.0 * accs["margin"],
+            "confidence_acc_pct": 100.0 * accs["confidence"],
+            "g0_acc_pct": 100.0 * accs["g0"],
+            "g1_roi_acc_pct": 100.0 * accs["g1_roi"],
+            "roi_minus_margin_pp": 100.0 * roi_minus_margin / float(n_tracks),
+            "roi_minus_g0_pp": 100.0 * roi_minus_g0 / float(n_tracks),
+        })
+
+    pool_roi_minus_margin = net_sum["g1_roi"] - net_sum["margin"]
+    pool_roi_minus_g0 = net_sum["g1_roi"] - net_sum["g0"]
+    rows.append({
+        group_col: "pooled",
+        "n_tracks": int(total_n),
+        "k": int(total_k),
+        "margin_net_gain": _clean_int_or_float(net_sum["margin"]),
+        "confidence_net_gain": _clean_int_or_float(net_sum["confidence"]),
+        "g0_net_gain": _clean_int_or_float(net_sum["g0"]),
+        "g1_roi_net_gain": _clean_int_or_float(net_sum["g1_roi"]),
+        "roi_minus_margin_net_gain": _clean_int_or_float(pool_roi_minus_margin),
+        "roi_minus_g0_net_gain": _clean_int_or_float(pool_roi_minus_g0),
+        "margin_acc_pct": 100.0 * acc_correct_sum["margin"] / float(total_n),
+        "confidence_acc_pct": 100.0 * acc_correct_sum["confidence"] / float(total_n),
+        "g0_acc_pct": 100.0 * acc_correct_sum["g0"] / float(total_n),
+        "g1_roi_acc_pct": 100.0 * acc_correct_sum["g1_roi"] / float(total_n),
+        "roi_minus_margin_pp": 100.0 * pool_roi_minus_margin / float(total_n),
+        "roi_minus_g0_pp": 100.0 * pool_roi_minus_g0 / float(total_n),
+    })
+
+    cols = [
+        group_col,
+        "n_tracks",
+        "k",
+        "margin_net_gain",
+        "confidence_net_gain",
+        "g0_net_gain",
+        "g1_roi_net_gain",
+        "roi_minus_margin_net_gain",
+        "roi_minus_g0_net_gain",
+        "margin_acc_pct",
+        "confidence_acc_pct",
+        "g0_acc_pct",
+        "g1_roi_acc_pct",
+        "roi_minus_margin_pp",
+        "roi_minus_g0_pp",
+    ]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def build_router_pair_overlap_table(pair_result: dict, group_col: str = "fold") -> pd.DataFrame:
+    """Build per-fold and pooled overlap/exclusive-outcome table from compare_router_pair_fixed_budget()."""
+    router_a = str(pair_result["router_a"])
+    router_b = str(pair_result["router_b"])
+    per_fold = pair_result.get("per_fold") or []
+    if not per_fold:
+        raise ValueError("pair_result['per_fold'] is empty")
+
+    rows = []
+    for pf in per_fold:
+        k_val = int(pf["k"])
+        only_a = int(pf["only_a"])
+        only_b = int(pf["only_b"])
+        both_selected = int(pf.get("both_selected", k_val - only_a))
+        if only_a != only_b:
+            raise AssertionError(f"Expected only_a == only_b in {group_col}={pf.get(group_col)}: {only_a} != {only_b}")
+        if both_selected < 0 or both_selected + only_a != k_val:
+            raise AssertionError(f"Invalid overlap partition in {group_col}={pf.get(group_col)}: both={both_selected}, only_a={only_a}, k={k_val}")
+
+        a_fixed = int(pf["only_a_fixed"])
+        a_intro = int(pf["only_a_introduced"])
+        b_fixed = int(pf["only_b_fixed"])
+        b_intro = int(pf["only_b_introduced"])
+        a_net = a_fixed - a_intro
+        b_net = b_fixed - b_intro
+        grp_raw = pf[group_col]
+        rows.append({
+            group_col: str(int(grp_raw)) if isinstance(grp_raw, (int, np.integer)) else str(grp_raw),
+            "router_a": router_a,
+            "router_b": router_b,
+            "n_tracks": int(pf["n_tracks"]),
+            "k": k_val,
+            "both_selected": both_selected,
+            "only_a_selected": only_a,
+            "only_b_selected": only_b,
+            "only_a_fixed": a_fixed,
+            "only_a_introduced": a_intro,
+            "only_a_net_gain": a_net,
+            "only_b_fixed": b_fixed,
+            "only_b_introduced": b_intro,
+            "only_b_net_gain": b_net,
+            "net_gain_diff": a_net - b_net,
+            "diff_pp": float(pf["diff_pp"]),
+        })
+
+    pool_k = int(pair_result["k_total"])
+    pool_both = int(pair_result["both_selected"])
+    pool_only_a = int(pair_result["only_a_selected"])
+    pool_only_b = int(pair_result["only_b_selected"])
+    pool_a_fixed = int(pair_result["only_a_fixed"])
+    pool_a_intro = int(pair_result["only_a_introduced"])
+    pool_b_fixed = int(pair_result["only_b_fixed"])
+    pool_b_intro = int(pair_result["only_b_introduced"])
+    pool_a_net = pool_a_fixed - pool_a_intro
+    pool_b_net = pool_b_fixed - pool_b_intro
+
+    if pool_only_a != pool_only_b:
+        raise AssertionError(f"Pooled only_a_selected != only_b_selected: {pool_only_a} != {pool_only_b}")
+    if pool_both + pool_only_a != pool_k:
+        raise AssertionError(f"Pooled both_selected + only_a_selected != k: {pool_both} + {pool_only_a} != {pool_k}")
+    if pool_a_net != int(pair_result["sum_g_only_a"]) or pool_b_net != int(pair_result["sum_g_only_b"]):
+        raise AssertionError("Pooled exclusive net gain does not match sum_g_only_a / sum_g_only_b")
+
+    pooled_row = {
+        group_col: "pooled",
+        "router_a": router_a,
+        "router_b": router_b,
+        "n_tracks": int(pair_result["n_tracks"]),
+        "k": pool_k,
+        "both_selected": pool_both,
+        "only_a_selected": pool_only_a,
+        "only_b_selected": pool_only_b,
+        "only_a_fixed": pool_a_fixed,
+        "only_a_introduced": pool_a_intro,
+        "only_a_net_gain": pool_a_net,
+        "only_b_fixed": pool_b_fixed,
+        "only_b_introduced": pool_b_intro,
+        "only_b_net_gain": pool_b_net,
+        "net_gain_diff": pool_a_net - pool_b_net,
+        "diff_pp": float(pair_result["diff_pp"]),
+    }
+
+    count_cols = (
+        "n_tracks",
+        "k",
+        "both_selected",
+        "only_a_selected",
+        "only_b_selected",
+        "only_a_fixed",
+        "only_a_introduced",
+        "only_a_net_gain",
+        "only_b_fixed",
+        "only_b_introduced",
+        "only_b_net_gain",
+        "net_gain_diff",
+    )
+    for col in count_cols:
+        fold_sum = sum(int(r[col]) for r in rows)
+        if fold_sum != int(pooled_row[col]):
+            raise AssertionError(f"Per-fold sum mismatch for {col}: {fold_sum} != {pooled_row[col]}")
+
+    rows.append(pooled_row)
+    cols = [
+        group_col,
+        "router_a",
+        "router_b",
+        "n_tracks",
+        "k",
+        "both_selected",
+        "only_a_selected",
+        "only_b_selected",
+        "only_a_fixed",
+        "only_a_introduced",
+        "only_a_net_gain",
+        "only_b_fixed",
+        "only_b_introduced",
+        "only_b_net_gain",
+        "net_gain_diff",
+        "diff_pp",
+    ]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def build_budget_sensitivity_contrasts(
+    sens_df: pd.DataFrame,
+    budgets=(0.05, 0.10, 0.25),
+    primary_budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Summarize pooled ROI - Margin and ROI - g0 contrasts across sensitivity quotas."""
+    if sens_df.empty:
+        raise ValueError("sens_df is empty")
+    if "budget" not in sens_df.columns:
+        raise ValueError("Missing 'budget' column in sens_df")
+
+    available_budgets = sens_df["budget"].astype(float).to_numpy()
+    out_rows = []
+    for b in budgets:
+        b_val = float(b)
+        if not np.any(np.isclose(available_budgets, b_val, atol=1e-9)):
+            continue
+        fc_df = build_rq1_fold_contrasts(
+            sens_df,
+            budget=b_val,
+            condition=condition,
+            group_col=group_col,
+        )
+        pooled = fc_df[fc_df[group_col] == "pooled"].iloc[0].to_dict()
+        pooled.pop(group_col, None)
+        out_rows.append({
+            "budget": b_val,
+            "budget_pct": int(round(100.0 * b_val)),
+            "role": "primary_locked" if np.isclose(b_val, float(primary_budget), atol=1e-9) else "sensitivity",
+            **pooled,
+        })
+
+    if not out_rows:
+        raise ValueError(f"None of requested budgets {budgets} found in sens_df")
+
+    cols = [
+        "budget",
+        "budget_pct",
+        "role",
+        "n_tracks",
+        "k",
+        "margin_net_gain",
+        "confidence_net_gain",
+        "g0_net_gain",
+        "g1_roi_net_gain",
+        "roi_minus_margin_net_gain",
+        "roi_minus_g0_net_gain",
+        "margin_acc_pct",
+        "confidence_acc_pct",
+        "g0_acc_pct",
+        "g1_roi_acc_pct",
+        "roi_minus_margin_pp",
+        "roi_minus_g0_pp",
+    ]
+    return pd.DataFrame(out_rows, columns=cols)
 
 
 def evaluate_rq2_dual_oracle(

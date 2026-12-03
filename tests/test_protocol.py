@@ -1068,11 +1068,11 @@ class ProtocolTest(unittest.TestCase):
             )
             self.assertEqual(rec_regen["recovery_mode"], "regenerated_logits_from_checkpoint")
 
-            # Verify 6-cell notebook JSON structure.
+            # Verify 7-cell notebook JSON structure.
             nb_path = Path(__file__).resolve().parents[1] / "notebooks/run_voi_defer.ipynb"
             nb = json.loads(nb_path.read_text(encoding="utf-8"))
             code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-            self.assertEqual(len(code_cells), 6)
+            self.assertEqual(len(code_cells), 7)
 
     def test_proposal_inventory_exclusions_duplicates_and_roi_crop_corr(self):
         from voi.data import inventory_tracks
@@ -1486,7 +1486,7 @@ class ProtocolTest(unittest.TestCase):
         nb_path = Path(__file__).resolve().parents[1] / "notebooks/run_voi_defer.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-        self.assertEqual(len(code_cells), 6)
+        self.assertEqual(len(code_cells), 7)
 
         with tempfile.TemporaryDirectory() as d:
             out_dir = Path(d) / "proposal_smoke"
@@ -1504,11 +1504,19 @@ class ProtocolTest(unittest.TestCase):
             for fname in (
                 "manifest.csv", "inventory_exclusions.csv", "inventory_class_counts.csv",
                 "rare_class_exceptions.csv", "protocol_lock.json", "oof_tracks.parquet",
+                "rq1_error_breakdown.csv", "rq1_fold_contrasts.csv",
+                "rq1_roi_vs_confidence_overlap.csv", "rq1_budget_sensitivity_contrasts.csv",
                 "table1_data_split.csv", "table2_clean_accuracy.csv",
                 "figure1_dual_oracle_bounds.png", "figure2_timely_accuracy_cost.png",
                 "proposal_summary.md", "eta_estimate.json", "status.json",
             ):
                 self.assertTrue((out_dir / fname).is_file(), f"Missing proposal output: {fname}")
+
+            bd_df = pd.read_csv(out_dir / "rq1_error_breakdown.csv")
+            self.assertTrue(
+                ((bd_df["router_a"] == "g1_roi") & (bd_df["router_b"] == "confidence")).any(),
+                "Expected g1_roi vs confidence row in rq1_error_breakdown.csv",
+            )
 
             status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
             self.assertTrue(status["complete"])
@@ -1902,6 +1910,233 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(s1["pilot_info"]["n_pilot"], 6)
             self.assertEqual(len(s1["manifest_df"]), 24)
             self.assertTrue(set(s1["manifest_df"]["track_id"]).isdisjoint(set(s1["pilot_info"]["pilot_ids"])))
+
+    def test_posthoc_rq1_fold_contrasts_overlap_and_fallbacks(self):
+        from voi.fixed_budget import (
+            build_budget_sensitivity_contrasts,
+            build_router_pair_overlap_table,
+            build_rq1_fold_contrasts,
+            compare_router_pair_fixed_budget,
+            evaluate_proposal_fixed_budget,
+        )
+        from voi.proposal_pipeline import run_posthoc_rq1_analysis
+        from voi.routers import PROPOSAL_ALL_ROUTERS
+
+        fold_sizes = {0: 349, 1: 349, 2: 348}
+        rows = []
+        rng = np.random.default_rng(123)
+        for fold_id, n_f in fold_sizes.items():
+            for idx in range(n_f):
+                tid = f"{fold_id:02d}_{idx:05d}"
+                # Give fold 2 lower baseline accuracy so track-weighted pooled acc != unweighted mean of fold accs.
+                if fold_id < 2:
+                    y = 0
+                    p0 = 0 if idx >= 100 else 1
+                else:
+                    y = 0
+                    p0 = 0 if idx >= 140 else 1
+
+                # Assign deterministic outcomes for pf:
+                # 0..49: gain = +1 (fixed error), 50..59: gain = -1 (introduced error), rest: 0.
+                if idx < 50:
+                    pf = 0  # p0 was 1 -> fixed (+1)
+                elif idx < 60:
+                    pf = 0  # p0 was 1 -> fixed (+1)
+                elif idx >= 140 and idx < 150:
+                    pf = 1  # p0 was 0 -> introduced (-1)
+                else:
+                    pf = p0
+
+                # Craft distinct top-35 priority scores for margin, confidence, g0, g1_roi.
+                base_scores = {r: -float(idx) for r in PROPOSAL_ALL_ROUTERS}
+
+                rows.append({
+                    "fold": fold_id,
+                    "condition": "clean_clean",
+                    "track_id": tid,
+                    "tie_break_key": f"tb_{fold_id}_{idx:05d}",
+                    "class_id": int(y),
+                    "p0": int(p0),
+                    "pf": int(pf),
+                    **{f"score_{r}": float(base_scores[r] + rng.uniform(-1e-6, 1e-6)) for r in PROPOSAL_ALL_ROUTERS},
+                })
+
+        oof_df = pd.DataFrame(rows)
+        # Set deterministic non-overlapping top-35 score assignments per fold:
+        # Fold 0:
+        #   both(g1_roi, conf): 0..24 (25 tracks: 10 fixed, 0 intro)
+        #   only_roi: 25..34 (10 tracks: 3 fixed, 1 intro -> +2)
+        #   only_conf: 35..44 (10 tracks: 2 fixed, 0 intro -> +2)
+        #   margin: net = 16; g0: net = 14
+        # Fold 1:
+        #   both: 0..29 (30 tracks: 12 fixed, 0 intro)
+        #   only_roi: 30..34 (5 tracks: 2 fixed, 1 intro -> +1)
+        #   only_conf: 35..39 (5 tracks: 1 fixed, 0 intro -> +1)
+        #   margin: net = 14; g0: net = 10
+        # Fold 2:
+        #   both: 0..29 (30 tracks: 9 fixed, 1 intro)
+        #   only_roi: 30..34 (5 tracks: 1 fixed, 0 intro -> +1)
+        #   only_conf: 35..39 (5 tracks: 2 fixed, 1 intro -> +1)
+        #   margin: net = 16; g0: net = 13
+        # Notice:
+        #   ROI net = 12 + 13 + 9 = 34; Conf net = 12 + 13 + 9 = 34 -> diff = 0!
+        #   Margin net = 16 + 14 + 16 = 46 -> ROI - Margin = -12 (non-zero across folds)
+        #   g0 net = 14 + 10 + 13 = 37 -> ROI - g0 = -3
+        #   ROI fixed = 13 + 14 + 10 = 37, intro = 1 + 1 + 1 = 3 -> net = 34
+        #   Conf fixed = 12 + 13 + 11 = 36, intro = 0 + 0 + 2 = 2 -> net = 34
+        #   So ROI fixed - Conf fixed = +1, ROI intro - Conf intro = +1, net diff = 0!
+        for fold_id, cfg_f in (
+            (0, {"both_n": 25, "both_fix": 10, "both_int": 0, "roi_fix": 3, "roi_int": 1, "conf_fix": 2, "conf_int": 0, "m_fix": 16, "m_int": 0, "g0_fix": 14, "g0_int": 0}),
+            (1, {"both_n": 30, "both_fix": 12, "both_int": 0, "roi_fix": 2, "roi_int": 1, "conf_fix": 1, "conf_int": 0, "m_fix": 14, "m_int": 0, "g0_fix": 10, "g0_int": 0}),
+            (2, {"both_n": 30, "both_fix": 9,  "both_int": 1, "roi_fix": 1, "roi_int": 0, "conf_fix": 2, "conf_int": 1, "m_fix": 16, "m_int": 0, "g0_fix": 13, "g0_int": 0}),
+        ):
+            m = oof_df["fold"] == fold_id
+            idxs = oof_df.index[m].tolist()
+            # Reset p0=0, pf=0 (gain=0) for all tracks in fold, then set explicit gain tracks.
+            oof_df.loc[idxs, "class_id"] = 0
+            oof_df.loc[idxs, "p0"] = 0
+            oof_df.loc[idxs, "pf"] = 0
+            # Make first 100 tracks in fold 0/1 and first 140 in fold 2 baseline errors (p0=1, pf=1 -> gain=0 unless changed),
+            # just so fold accuracies differ across folds!
+            n_base_err = 100 if fold_id < 2 else 140
+            # Partition track indices cleanly:
+            # 0..n_base_err-1 have p0=1, pf=1 (baseline error, gain=0 unless pf=0 -> gain=+1)
+            # n_base_err..n_f-1 have p0=0, pf=0 (baseline correct, gain=0 unless pf=1 -> gain=-1)
+            oof_df.loc[idxs[:n_base_err], "p0"] = 1
+            oof_df.loc[idxs[:n_base_err], "pf"] = 1
+
+            # Allocate gain=+1 tracks from [0..99] and gain=-1 tracks from [n_base_err..n_base_err+39]
+            fix_pool = iter(idxs[:n_base_err])
+            int_pool = iter(idxs[n_base_err:n_base_err + 40])
+            zero_pool = iter(idxs[n_base_err + 40:])
+
+            def _take(n_fix, n_int, total):
+                picked = []
+                for _ in range(n_fix):
+                    t = next(fix_pool)
+                    oof_df.loc[t, "pf"] = 0  # gain = +1
+                    picked.append(t)
+                for _ in range(n_int):
+                    t = next(int_pool)
+                    oof_df.loc[t, "pf"] = 1  # gain = -1
+                    picked.append(t)
+                while len(picked) < total:
+                    picked.append(next(zero_pool))
+                return picked
+
+            only_n = 35 - cfg_f["both_n"]
+            both_t = _take(cfg_f["both_fix"], cfg_f["both_int"], cfg_f["both_n"])
+            only_roi_t = _take(cfg_f["roi_fix"], cfg_f["roi_int"], only_n)
+            only_conf_t = _take(cfg_f["conf_fix"], cfg_f["conf_int"], only_n)
+            # Give margin and g0 their own tracks from remaining pools? No, they can share fix_pool/zero_pool,
+            # wait: fix_pool already yielded tracks with pf=0 (gain=+1)! If margin needs m_fix tracks, let's set
+            # margin and g0 scores separately using disjoint or fresh gain tracks? Even simpler:
+            # Let's give margin its own score on tracks we put into a separate slice, OR put gain=+1 on 60 tracks first
+            # and pick subsets! Wait: both_t + only_roi_t + only_conf_t use at most 16 fixes and 2 intros.
+            # Remaining fix_pool still has 84 tracks! Let's mark next 20 of fix_pool as gain=+1 for margin/g0:
+            margin_fix_t = [next(fix_pool) for _ in range(cfg_f["m_fix"])]
+            for t in margin_fix_t:
+                oof_df.loc[t, "pf"] = 0
+            margin_t = margin_fix_t + [next(zero_pool) for _ in range(35 - cfg_f["m_fix"])]
+
+            g0_t = margin_fix_t[:cfg_f["g0_fix"]] + [next(zero_pool) for _ in range(35 - cfg_f["g0_fix"])]
+
+            for r in PROPOSAL_ALL_ROUTERS:
+                oof_df.loc[idxs, f"score_{r}"] = -100.0
+            oof_df.loc[both_t + only_roi_t, "score_g1_roi"] = 10.0
+            oof_df.loc[both_t + only_conf_t, "score_confidence"] = 10.0
+            oof_df.loc[margin_t, "score_margin"] = 10.0
+            oof_df.loc[g0_t, "score_g0"] = 10.0
+
+        fixed_clean_10 = evaluate_proposal_fixed_budget(
+            oof_df, budgets=(0.10,), router_keys=PROPOSAL_ALL_ROUTERS, group_col="fold"
+        )
+        clean_sens_df = evaluate_proposal_fixed_budget(
+            oof_df,
+            budgets=(0.05, 0.10, 0.25),
+            router_keys=("confidence", "margin", "max_logit_norm", "g0", "g1_roi", "ridge_crop", "ridge_roi_only"),
+            group_col="fold",
+        )
+
+        # 1. Check build_rq1_fold_contrasts
+        fc_df = build_rq1_fold_contrasts(fixed_clean_10, budget=0.10, condition="clean_clean", group_col="fold")
+        self.assertEqual(fc_df["fold"].tolist(), ["0", "1", "2", "pooled"])
+        self.assertEqual(fc_df["k"].tolist(), [35, 35, 35, 105])
+        self.assertEqual(fc_df["n_tracks"].tolist(), [349, 349, 348, 1046])
+        pooled_fc = fc_df[fc_df["fold"] == "pooled"].iloc[0]
+        self.assertEqual(pooled_fc["margin_net_gain"], 46)
+        self.assertEqual(pooled_fc["confidence_net_gain"], 34)
+        self.assertEqual(pooled_fc["g0_net_gain"], 37)
+        self.assertEqual(pooled_fc["g1_roi_net_gain"], 34)
+        self.assertEqual(pooled_fc["roi_minus_margin_net_gain"], -12)
+        self.assertEqual(pooled_fc["roi_minus_g0_net_gain"], -3)
+        # Verify track-weighted pooled accuracy differs from unweighted mean of fold accuracies.
+        unweighted_mean_acc = float(fc_df[fc_df["fold"] != "pooled"]["g1_roi_acc_pct"].mean())
+        self.assertNotAlmostEqual(float(pooled_fc["g1_roi_acc_pct"]), unweighted_mean_acc, places=4)
+        expected_weighted_acc = 100.0 * ((349 - 100 + 12) + (349 - 100 + 13) + (348 - 140 + 9)) / 1046.0
+        self.assertAlmostEqual(float(pooled_fc["g1_roi_acc_pct"]), expected_weighted_acc, places=9)
+
+        # 2. Check build_router_pair_overlap_table
+        pair = compare_router_pair_fixed_budget(
+            oof_df, router_a="g1_roi", router_b="confidence", budget=0.10, condition="clean_clean", group_col="fold"
+        )
+        ov_df = build_router_pair_overlap_table(pair, group_col="fold")
+        self.assertEqual(ov_df["fold"].tolist(), ["0", "1", "2", "pooled"])
+        self.assertEqual(ov_df["both_selected"].tolist(), [25, 30, 30, 85])
+        self.assertEqual(ov_df["only_a_selected"].tolist(), [10, 5, 5, 20])
+        self.assertEqual(ov_df["only_b_selected"].tolist(), [10, 5, 5, 20])
+        pooled_ov = ov_df[ov_df["fold"] == "pooled"].iloc[0]
+        self.assertEqual(int(pooled_ov["only_a_fixed"]) - int(pooled_ov["only_b_fixed"]), 1)
+        self.assertEqual(int(pooled_ov["only_a_introduced"]) - int(pooled_ov["only_b_introduced"]), 1)
+        self.assertEqual(int(pooled_ov["net_gain_diff"]), 0)
+
+        # 3. Check build_budget_sensitivity_contrasts
+        sens_c_df = build_budget_sensitivity_contrasts(clean_sens_df, budgets=(0.05, 0.10, 0.25))
+        self.assertEqual(sens_c_df["budget_pct"].tolist(), [5, 10, 25])
+        self.assertEqual(sens_c_df["role"].tolist(), ["sensitivity", "primary_locked", "sensitivity"])
+
+        # 4. Check all 3 modes of run_posthoc_rq1_analysis + standalone Cell 6 execution
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d) / "run_out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            oof_df.to_parquet(out_dir / "oof_tracks.parquet", index=False)
+            fixed_clean_10.to_csv(out_dir / "rq1_clean_by_fold.csv", index=False)
+            clean_sens_df.to_csv(out_dir / "appendix_sensitivity_budgets.csv", index=False)
+
+            res_mem = run_posthoc_rq1_analysis(
+                fixed_clean_df=fixed_clean_10, oof_df=oof_df, sens_df=clean_sens_df, save_outputs=False
+            )
+            res_disk = run_posthoc_rq1_analysis(out_dir=out_dir, save_outputs=True)
+
+            # Parquet-only fallback (delete CSVs)
+            (out_dir / "rq1_clean_by_fold.csv").unlink()
+            (out_dir / "appendix_sensitivity_budgets.csv").unlink()
+            res_pq = run_posthoc_rq1_analysis(out_dir=out_dir, save_outputs=False)
+
+            self.assertEqual(res_mem["sources"]["oof_df"], "in_memory")
+            self.assertTrue(res_disk["sources"]["fixed_clean_df"].endswith("rq1_clean_by_fold.csv"))
+            self.assertEqual(res_pq["sources"]["fixed_clean_df"], "reconstructed_from_oof_parquet")
+            self.assertEqual(res_pq["sources"]["sens_df"], "reconstructed_from_oof_parquet")
+
+            for key in ("fold_contrasts_df", "roi_vs_conf_overlap_df", "budget_sens_contrasts_df"):
+                pd.testing.assert_frame_equal(res_mem[key], res_disk[key])
+                pd.testing.assert_frame_equal(res_mem[key], res_pq[key])
+
+            # Standalone Cell 6 execution in fresh namespace (without ctx or s3)
+            nb_path = Path(__file__).resolve().parents[1] / "notebooks/run_voi_defer.ipynb"
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            cell6 = [c for c in nb["cells"] if c["cell_type"] == "code"][-1]
+            with patch.dict("os.environ", {"VOI_PROPOSAL_OUT": str(out_dir)}):
+                ns = {"__name__": "__main__"}
+                exec("".join(cell6["source"]), ns)
+            self.assertIn("posthoc_rq1", ns)
+            self.assertTrue(ns["posthoc_rq1"]["checks"]["all_invariants_passed"])
+            for csv_name in (
+                "rq1_fold_contrasts.csv",
+                "rq1_roi_vs_confidence_overlap.csv",
+                "rq1_budget_sensitivity_contrasts.csv",
+            ):
+                self.assertTrue((out_dir / csv_name).is_file())
 
 
 if __name__ == "__main__":

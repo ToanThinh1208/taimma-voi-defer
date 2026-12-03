@@ -42,7 +42,11 @@ from .data import (
     scan_tracks_pre_dedup,
 )
 from .fixed_budget import (
+    _clean_int_or_float,
     budget_k,
+    build_budget_sensitivity_contrasts,
+    build_router_pair_overlap_table,
+    build_rq1_fold_contrasts,
     compare_router_pair_fixed_budget,
     evaluate_proposal_fixed_budget,
     evaluate_rq2_dual_oracle,
@@ -1202,13 +1206,37 @@ def stage3_fit_routers_and_rq1(ctx: dict, s1: dict, s2: dict) -> dict:
     write_table(shift_df, out_dir / "appendix_robustness_shift.csv")
 
     pair_breakdowns = [
-        compare_router_pair_fixed_budget(clean_oof, "g1_roi", "margin", budget=float(p_cfg["defer_budget"]), condition="clean_clean"),
-        compare_router_pair_fixed_budget(clean_oof, "g1_roi", "g0", budget=float(p_cfg["defer_budget"]), condition="clean_clean"),
-        compare_router_pair_fixed_budget(clean_oof, "ridge_crop", "margin", budget=float(p_cfg["defer_budget"]), condition="clean_clean"),
-        compare_router_pair_fixed_budget(clean_oof, "ridge_crop", "g0", budget=float(p_cfg["defer_budget"]), condition="clean_clean"),
+        compare_router_pair_fixed_budget(clean_oof, "g1_roi", "margin", budget=float(p_cfg["defer_budget"]), condition="clean_clean", group_col="fold"),
+        compare_router_pair_fixed_budget(clean_oof, "g1_roi", "g0", budget=float(p_cfg["defer_budget"]), condition="clean_clean", group_col="fold"),
+        compare_router_pair_fixed_budget(clean_oof, "g1_roi", "confidence", budget=float(p_cfg["defer_budget"]), condition="clean_clean", group_col="fold"),
+        compare_router_pair_fixed_budget(clean_oof, "ridge_crop", "margin", budget=float(p_cfg["defer_budget"]), condition="clean_clean", group_col="fold"),
+        compare_router_pair_fixed_budget(clean_oof, "ridge_crop", "g0", budget=float(p_cfg["defer_budget"]), condition="clean_clean", group_col="fold"),
     ]
     breakdown_df = pd.DataFrame([{k: v for k, v in rec.items() if k != "per_fold"} for rec in pair_breakdowns])
     write_table(breakdown_df, out_dir / "rq1_error_breakdown.csv")
+
+    fold_contrasts_df = build_rq1_fold_contrasts(
+        fixed_clean_10,
+        budget=float(p_cfg["defer_budget"]),
+        condition="clean_clean",
+        group_col="fold",
+    )
+    write_table(fold_contrasts_df, out_dir / "rq1_fold_contrasts.csv")
+
+    roi_vs_conf_pair = next(
+        rec for rec in pair_breakdowns if rec["router_a"] == "g1_roi" and rec["router_b"] == "confidence"
+    )
+    roi_vs_conf_overlap_df = build_router_pair_overlap_table(roi_vs_conf_pair, group_col="fold")
+    write_table(roi_vs_conf_overlap_df, out_dir / "rq1_roi_vs_confidence_overlap.csv")
+
+    budget_sens_contrasts_df = build_budget_sensitivity_contrasts(
+        clean_sens_df,
+        budgets=tuple(float(b) for b in p_cfg["clean_sensitivity_budgets"]),
+        primary_budget=float(p_cfg["defer_budget"]),
+        condition="clean_clean",
+        group_col="fold",
+    )
+    write_table(budget_sens_contrasts_df, out_dir / "rq1_budget_sensitivity_contrasts.csv")
 
     inv_res = verify_proposal_invariants(
         oof_df,
@@ -1227,6 +1255,10 @@ def stage3_fit_routers_and_rq1(ctx: dict, s1: dict, s2: dict) -> dict:
         "clean_sens_df": clean_sens_df,
         "shift_df": shift_df,
         "breakdown_df": breakdown_df,
+        "pair_breakdowns": pair_breakdowns,
+        "fold_contrasts_df": fold_contrasts_df,
+        "roi_vs_conf_overlap_df": roi_vs_conf_overlap_df,
+        "budget_sens_contrasts_df": budget_sens_contrasts_df,
         "invariants": inv_res,
     }
 
@@ -1425,6 +1457,259 @@ def stage5_verify_and_export(ctx: dict, s1: dict, s2: dict, s3: dict, s4: dict) 
         "table1_df": table1_df,
         "table2_df": table2_df,
         "summary_md": summary_md,
+    }
+
+
+def _discover_posthoc_out_dir() -> Path | None:
+    """Locate an existing proposal output directory containing saved OOF artifacts."""
+    candidates: list[Path] = []
+    for env_name in ("VOI_POSTHOC_DIR", "VOI_PROPOSAL_OUT"):
+        val = _clean_env_path(env_name)
+        if val:
+            candidates.append(Path(val).resolve())
+    candidates.extend([
+        Path("/kaggle/working/results_proposal"),
+        Path("results_proposal").resolve(),
+    ])
+    for cand in candidates:
+        if (cand / "oof_tracks.parquet").is_file() or (cand / "rq1_clean_by_fold.csv").is_file():
+            return cand
+
+    kaggle_in = Path("/kaggle/input")
+    if kaggle_in.is_dir():
+        parquet_dirs = [p.parent for p in sorted(kaggle_in.rglob("oof_tracks.parquet"))]
+        for d in parquet_dirs:
+            if (d / "rq1_clean_by_fold.csv").is_file():
+                return d
+        if parquet_dirs:
+            return parquet_dirs[0]
+
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _resolve_posthoc_save_dir(resolved_out_dir: Path | None, save_dir=None) -> Path:
+    """Resolve a writable output directory for post-hoc RQ1 CSV files."""
+    if save_dir is not None:
+        return Path(save_dir).resolve()
+    if resolved_out_dir is not None:
+        is_kaggle_input = resolved_out_dir.as_posix().startswith("/kaggle/input")
+        if not is_kaggle_input:
+            return resolved_out_dir
+    if Path("/kaggle/working").is_dir():
+        return Path("/kaggle/working/results_proposal_posthoc")
+    return Path("results_proposal_posthoc").resolve()
+
+
+def run_posthoc_rq1_analysis(
+    out_dir=None,
+    save_dir=None,
+    fixed_clean_df: pd.DataFrame | None = None,
+    oof_df: pd.DataFrame | None = None,
+    sens_df: pd.DataFrame | None = None,
+    budget: float = 0.10,
+    sensitivity_budgets=(0.05, 0.10, 0.25),
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+    save_outputs: bool = True,
+) -> dict:
+    """Run CPU post-hoc RQ1 fold-contrast, ROI-vs-Confidence overlap, and budget sensitivity tables.
+
+    Supports three input modes:
+    1. In-memory DataFrames from an active Stage 3 kernel (fixed_clean_df, oof_df, sens_df).
+    2. Saved Stage 3 outputs on disk (rq1_clean_by_fold.csv, oof_tracks.parquet, appendix_sensitivity_budgets.csv).
+    3. Parquet-only fallback reconstructing rq1_clean_by_fold and sensitivity tables from oof_tracks.parquet.
+    """
+    resolved_out_dir = Path(out_dir).resolve() if out_dir is not None else _discover_posthoc_out_dir()
+    resolved_save_dir = _resolve_posthoc_save_dir(resolved_out_dir, save_dir=save_dir)
+    sources: dict[str, str] = {}
+
+    if oof_df is not None:
+        oof_loaded = oof_df.copy()
+        sources["oof_df"] = "in_memory"
+    elif resolved_out_dir is not None and (resolved_out_dir / "oof_tracks.parquet").is_file():
+        oof_path = resolved_out_dir / "oof_tracks.parquet"
+        oof_loaded = pd.read_parquet(oof_path)
+        sources["oof_df"] = str(oof_path)
+    else:
+        raise FileNotFoundError(
+            "oof_tracks.parquet is required to recover exact per-fold top-k selections and ROI vs Confidence "
+            "overlap counts (a saved .ipynb output alone does not preserve per-track selection masks)."
+        )
+
+    clean_oof = oof_loaded[oof_loaded["condition"].astype(str) == str(condition)].copy()
+    if clean_oof.empty:
+        raise ValueError(f"No rows found in oof_df for condition={condition!r}")
+
+    if fixed_clean_df is not None:
+        fixed_loaded = fixed_clean_df.copy()
+        sources["fixed_clean_df"] = "in_memory"
+    elif resolved_out_dir is not None and (resolved_out_dir / "rq1_clean_by_fold.csv").is_file():
+        fc_path = resolved_out_dir / "rq1_clean_by_fold.csv"
+        fixed_loaded = pd.read_csv(fc_path)
+        sources["fixed_clean_df"] = str(fc_path)
+    else:
+        fixed_loaded = evaluate_proposal_fixed_budget(
+            clean_oof,
+            budgets=(float(budget),),
+            router_keys=PROPOSAL_ALL_ROUTERS,
+            group_col=group_col,
+        )
+        sources["fixed_clean_df"] = "reconstructed_from_oof_parquet"
+
+    if sens_df is not None:
+        sens_loaded = sens_df.copy()
+        sources["sens_df"] = "in_memory"
+    elif resolved_out_dir is not None and (resolved_out_dir / "appendix_sensitivity_budgets.csv").is_file():
+        sens_path = resolved_out_dir / "appendix_sensitivity_budgets.csv"
+        sens_loaded = pd.read_csv(sens_path)
+        sources["sens_df"] = str(sens_path)
+    else:
+        sens_loaded = evaluate_proposal_fixed_budget(
+            clean_oof,
+            budgets=tuple(float(b) for b in sensitivity_budgets),
+            router_keys=("confidence", "margin", "max_logit_norm", "g0", "g1_roi", "ridge_crop", "ridge_roi_only"),
+            group_col=group_col,
+        )
+        sources["sens_df"] = "reconstructed_from_oof_parquet"
+
+    fold_contrasts_df = build_rq1_fold_contrasts(
+        fixed_loaded,
+        budget=float(budget),
+        condition=condition,
+        group_col=group_col,
+    )
+    pair_roi_vs_conf = compare_router_pair_fixed_budget(
+        oof_loaded,
+        router_a="g1_roi",
+        router_b="confidence",
+        budget=float(budget),
+        condition=condition,
+        group_col=group_col,
+    )
+    roi_vs_conf_overlap_df = build_router_pair_overlap_table(pair_roi_vs_conf, group_col=group_col)
+    budget_sens_contrasts_df = build_budget_sensitivity_contrasts(
+        sens_loaded,
+        budgets=tuple(float(b) for b in sensitivity_budgets),
+        primary_budget=float(budget),
+        condition=condition,
+        group_col=group_col,
+    )
+
+    # Unconditional mathematical invariants across the generated tables.
+    fc_folds = fold_contrasts_df[fold_contrasts_df[group_col] != "pooled"]
+    fc_pooled = fold_contrasts_df[fold_contrasts_df[group_col] == "pooled"].iloc[0]
+    for col in (
+        "n_tracks",
+        "k",
+        "margin_net_gain",
+        "confidence_net_gain",
+        "g0_net_gain",
+        "g1_roi_net_gain",
+        "roi_minus_margin_net_gain",
+        "roi_minus_g0_net_gain",
+    ):
+        fold_sum = float(fc_folds[col].sum())
+        pool_val = float(fc_pooled[col])
+        if abs(fold_sum - pool_val) > 1e-9:
+            raise AssertionError(f"Fold sum mismatch for {col}: {fold_sum} != {pool_val}")
+
+    ov_folds = roi_vs_conf_overlap_df[roi_vs_conf_overlap_df[group_col] != "pooled"]
+    ov_pooled = roi_vs_conf_overlap_df[roi_vs_conf_overlap_df[group_col] == "pooled"].iloc[0]
+    for row in ov_folds.itertuples(index=False):
+        if int(row.only_a_selected) != int(row.only_b_selected):
+            raise AssertionError(f"only_a_selected != only_b_selected in fold={getattr(row, group_col)}")
+        if int(row.both_selected) + int(row.only_a_selected) != int(row.k):
+            raise AssertionError(f"both_selected + only_a_selected != k in fold={getattr(row, group_col)}")
+
+    fixed_sub = fixed_loaded.copy()
+    if "condition" in fixed_sub.columns:
+        fixed_sub = fixed_sub[fixed_sub["condition"].astype(str) == str(condition)]
+    if "budget" in fixed_sub.columns:
+        fixed_sub = fixed_sub[np.isclose(fixed_sub["budget"].astype(float), float(budget), atol=1e-9)]
+    roi_rows = fixed_sub[fixed_sub["router"].astype(str) == "g1_roi"]
+    conf_rows = fixed_sub[fixed_sub["router"].astype(str) == "confidence"]
+
+    roi_fixed_total = float(roi_rows["fixed_errors"].sum())
+    roi_intro_total = float(roi_rows["introduced_errors"].sum())
+    roi_net_total = float(roi_rows["net_correct_gain"].sum())
+    conf_fixed_total = float(conf_rows["fixed_errors"].sum())
+    conf_intro_total = float(conf_rows["introduced_errors"].sum())
+    conf_net_total = float(conf_rows["net_correct_gain"].sum())
+
+    ov_fixed_diff = int(ov_pooled["only_a_fixed"]) - int(ov_pooled["only_b_fixed"])
+    ov_intro_diff = int(ov_pooled["only_a_introduced"]) - int(ov_pooled["only_b_introduced"])
+    ov_net_diff = int(ov_pooled["net_gain_diff"])
+
+    if abs(ov_fixed_diff - (roi_fixed_total - conf_fixed_total)) > 1e-6:
+        raise AssertionError(
+            f"Exclusive fixed diff {ov_fixed_diff} != total fixed diff {roi_fixed_total - conf_fixed_total}"
+        )
+    if abs(ov_intro_diff - (roi_intro_total - conf_intro_total)) > 1e-6:
+        raise AssertionError(
+            f"Exclusive introduced diff {ov_intro_diff} != total introduced diff {roi_intro_total - conf_intro_total}"
+        )
+    if abs(ov_net_diff - (roi_net_total - conf_net_total)) > 1e-6:
+        raise AssertionError(f"Exclusive net gain diff {ov_net_diff} != total net diff {roi_net_total - conf_net_total}")
+
+    k_by_fold = [int(v) for v in fc_folds["k"].tolist()]
+    n_tracks_by_fold = [int(v) for v in fc_folds["n_tracks"].tolist()]
+    roi_minus_margin_val = fc_pooled["roi_minus_margin_net_gain"]
+    roi_minus_g0_val = fc_pooled["roi_minus_g0_net_gain"]
+
+    checks = {
+        "k_by_fold": k_by_fold,
+        "n_tracks_by_fold": n_tracks_by_fold,
+        "total_n_tracks": int(fc_pooled["n_tracks"]),
+        "total_k": int(fc_pooled["k"]),
+        "pooled_roi_minus_margin_net_gain": roi_minus_margin_val,
+        "pooled_roi_minus_g0_net_gain": roi_minus_g0_val,
+        "pooled_roi_fixed": _clean_int_or_float(roi_fixed_total),
+        "pooled_roi_introduced": _clean_int_or_float(roi_intro_total),
+        "pooled_conf_fixed": _clean_int_or_float(conf_fixed_total),
+        "pooled_conf_introduced": _clean_int_or_float(conf_intro_total),
+        "pooled_overlap_fixed_diff": int(ov_fixed_diff),
+        "pooled_overlap_intro_diff": int(ov_intro_diff),
+        "pooled_overlap_net_gain_diff": int(ov_net_diff),
+        "all_invariants_passed": True,
+        "matches_seed17_reference_run": bool(
+            k_by_fold == [35, 35, 35]
+            and int(fc_pooled["n_tracks"]) == 1046
+            and roi_minus_margin_val == -7
+            and roi_minus_g0_val == 2
+            and ov_fixed_diff == 1
+            and ov_intro_diff == 1
+            and ov_net_diff == 0
+        ),
+    }
+
+    output_paths: dict[str, str] = {}
+    if save_outputs:
+        resolved_save_dir.mkdir(parents=True, exist_ok=True)
+        p_fc = resolved_save_dir / "rq1_fold_contrasts.csv"
+        p_ov = resolved_save_dir / "rq1_roi_vs_confidence_overlap.csv"
+        p_sens = resolved_save_dir / "rq1_budget_sensitivity_contrasts.csv"
+        write_table(fold_contrasts_df, p_fc)
+        write_table(roi_vs_conf_overlap_df, p_ov)
+        write_table(budget_sens_contrasts_df, p_sens)
+        output_paths = {
+            "rq1_fold_contrasts": str(p_fc),
+            "rq1_roi_vs_confidence_overlap": str(p_ov),
+            "rq1_budget_sensitivity_contrasts": str(p_sens),
+        }
+
+    return {
+        "fold_contrasts_df": fold_contrasts_df,
+        "roi_vs_conf_overlap_df": roi_vs_conf_overlap_df,
+        "budget_sens_contrasts_df": budget_sens_contrasts_df,
+        "pair_roi_vs_conf": pair_roi_vs_conf,
+        "checks": checks,
+        "sources": sources,
+        "out_dir": str(resolved_out_dir) if resolved_out_dir is not None else None,
+        "save_dir": str(resolved_save_dir),
+        "output_paths": output_paths,
     }
 
 
