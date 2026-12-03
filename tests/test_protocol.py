@@ -1857,6 +1857,52 @@ class ProtocolTest(unittest.TestCase):
                     root, prop_cfg, pilot_manifest_path=swapped_path, old_results_dir=old_dir, require_expected_count=True
                 )
 
+    def test_proposal_legacy_seed_pilot_reconstruction_in_full_mode(self):
+        from voi.proposal_pipeline import (
+            setup_notebook_run,
+            stage0_setup_and_provenance,
+            stage1_inventory_pilot_and_lock,
+        )
+
+        cfg_path = Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            _write_synthetic_gtsrb(root, classes=(0, 1, 2), tracks_per_class=10, size=16)
+
+            # Without reconstruct_pilot_from_legacy_seed, full mode still requires external pilot anchor.
+            ctx_strict = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_strict",
+                config_path=cfg_path,
+                reconstruct_pilot_from_legacy_seed=False,
+                device_str="cpu",
+            )
+            ctx_strict["cfg"]["proposal"]["expected_pilot_count"] = 6
+            with self.assertRaisesRegex(ValueError, "VOI_PILOT_IDS_SHA"):
+                stage1_inventory_pilot_and_lock(ctx_strict)
+
+            # With setup_notebook_run (reconstruct_pilot_from_legacy_seed=True by default), full mode reconstructs
+            # and excludes the exact legacy split_seed=17 eval tracks without external old_results/SHA.
+            out_recon = Path(d) / "out_recon"
+            env_patch = {
+                "VOI_DATA": str(root),
+                "VOI_PROPOSAL_OUT": str(out_recon),
+                "VOI_OLD_RESULTS": "",
+                "VOI_PILOT_MANIFEST": "",
+                "VOI_PILOT_IDS_SHA": "",
+                "VOI_ALLOW_UNVERIFIED_PILOT": "0",
+            }
+            with patch.dict("os.environ", env_patch):
+                ctx_recon = setup_notebook_run(run_mode="full", repo=Path(__file__).resolve().parents[1])
+            ctx_recon["cfg"]["proposal"]["expected_pilot_count"] = 6
+            s1 = stage1_inventory_pilot_and_lock(ctx_recon)
+
+            self.assertEqual(s1["pilot_info"]["status"], "reconstructed_from_legacy_seed")
+            self.assertEqual(s1["pilot_info"]["n_pilot"], 6)
+            self.assertEqual(len(s1["manifest_df"]), 24)
+            self.assertTrue(set(s1["manifest_df"]["track_id"]).isdisjoint(set(s1["pilot_info"]["pilot_ids"])))
+
 
 if __name__ == "__main__":
     unittest.main()

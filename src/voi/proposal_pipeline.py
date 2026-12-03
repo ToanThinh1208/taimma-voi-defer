@@ -93,6 +93,7 @@ def make_proposal_config(
     base_config_path=REPO / "configs/gtsrb.yaml",
     smoke_data_mode: str = "synthetic",
     allow_unverified_pilot: bool = False,
+    reconstruct_pilot_from_legacy_seed: bool = False,
 ) -> dict:
     """Build locked configuration for proposal execution in smoke_test or full mode."""
     if run_mode not in {"smoke_test", "full"}:
@@ -142,6 +143,7 @@ def make_proposal_config(
     p["run_mode"] = run_mode
     p["smoke_data_mode"] = smoke_data_mode
     p["allow_unverified_pilot"] = bool(allow_unverified_pilot)
+    p["reconstruct_pilot_from_legacy_seed"] = bool(reconstruct_pilot_from_legacy_seed)
     p["bootstrap_samples"] = int(p["bootstrap_samples_smoke"] if run_mode == "smoke_test" else p["bootstrap_samples_full"])
     p["eval_conditions"] = dict(p["eval_conditions_smoke"] if run_mode == "smoke_test" else p["eval_conditions_full"])
 
@@ -282,6 +284,7 @@ def stage0_setup_and_provenance(
     pilot_manifest_path=None,
     pilot_ids_sha: str | None = None,
     allow_unverified_pilot: bool = False,
+    reconstruct_pilot_from_legacy_seed: bool = False,
     device_str: str | None = None,
 ) -> dict:
     """Stage 0: resolve config, data root, output dir, SHA provenance, and determinism."""
@@ -290,6 +293,7 @@ def stage0_setup_and_provenance(
         base_config_path=config_path,
         smoke_data_mode=smoke_data_mode,
         allow_unverified_pilot=allow_unverified_pilot,
+        reconstruct_pilot_from_legacy_seed=reconstruct_pilot_from_legacy_seed,
     )
     if out_dir is None:
         default_name = "results_proposal" if run_mode == "full" else "results_proposal_smoke"
@@ -365,6 +369,87 @@ def stage0_setup_and_provenance(
     }
 
 
+def _clean_env_path(name: str) -> str | None:
+    val = (os.environ.get(name, "") or "").strip()
+    if not val or ("<" in val and ">" in val):
+        return None
+    return val
+
+
+def setup_notebook_run(
+    run_mode: str | None = None,
+    repo: Path | str | None = None,
+    smoke_data_mode: str | None = None,
+    reconstruct_pilot_from_legacy_seed: bool = True,
+) -> dict:
+    """One-call setup for Kaggle/local notebook runs (auto-discovers GTSRB and optional old_results)."""
+    mode = run_mode or os.environ.get("VOI_RUN_MODE", "full")
+    smoke_mode = smoke_data_mode or os.environ.get("VOI_SMOKE_DATA_MODE", "synthetic")
+    allow_unverified = os.environ.get("VOI_ALLOW_UNVERIFIED_PILOT", "0") == "1"
+    repo_path = Path(repo).resolve() if repo is not None else REPO
+
+    data_env = _clean_env_path("VOI_DATA")
+    if data_env:
+        data_arg = data_env
+    elif mode == "full" or smoke_mode == "dataset":
+        data_arg = "/kaggle/input"
+    else:
+        data_arg = None
+
+    if data_arg is None:
+        old_results_env = None
+        pilot_manifest_env = None
+        pilot_ids_sha_env = None
+    else:
+        old_results_env = _clean_env_path("VOI_OLD_RESULTS")
+        pilot_manifest_env = _clean_env_path("VOI_PILOT_MANIFEST")
+        pilot_ids_sha_env = (os.environ.get("VOI_PILOT_IDS_SHA") or "").strip() or None
+        if old_results_env is None and pilot_manifest_env is None and Path("/kaggle/input").is_dir():
+            for prov_file in sorted(Path("/kaggle/input").rglob("provenance.json")):
+                cand = prov_file.parent
+                if not (cand / "manifest.csv").is_file():
+                    continue
+                try:
+                    if json.loads(prov_file.read_text(encoding="utf-8")).get("manifest_sha"):
+                        old_results_env = str(cand)
+                        pilot_manifest_env = str(cand / "manifest.csv")
+                        break
+                except Exception:
+                    continue
+        if old_results_env is not None and not (
+            (Path(old_results_env) / "provenance.json").is_file()
+            and (Path(old_results_env) / "manifest.csv").is_file()
+        ):
+            raise ValueError(
+                f"VOI_OLD_RESULTS={old_results_env!r} must contain provenance.json and manifest.csv."
+            )
+        if pilot_manifest_env is not None and not Path(pilot_manifest_env).is_file():
+            raise FileNotFoundError(f"VOI_PILOT_MANIFEST={pilot_manifest_env!r} not found.")
+
+    default_out = "/kaggle/working/results_proposal" if mode == "full" else "/kaggle/working/results_proposal_smoke"
+    out_arg = _clean_env_path("VOI_PROPOSAL_OUT") or default_out
+
+    ctx = stage0_setup_and_provenance(
+        run_mode=mode,
+        data_path=data_arg,
+        out_dir=out_arg,
+        config_path=repo_path / "configs/gtsrb.yaml",
+        smoke_data_mode=smoke_mode,
+        old_results_dir=old_results_env,
+        pilot_manifest_path=pilot_manifest_env,
+        pilot_ids_sha=pilot_ids_sha_env,
+        allow_unverified_pilot=allow_unverified,
+        reconstruct_pilot_from_legacy_seed=reconstruct_pilot_from_legacy_seed,
+    )
+    print(
+        f"Mode={ctx['cfg']['run_mode']} | SmokeData={smoke_mode} | Device={ctx['device']} | "
+        f"Out={ctx['out_dir']} | GitSHA={ctx['provenance']['current_git_sha'][:10]} | "
+        f"CodeSHA={ctx['code_sha'][:10]} | DataSHA={ctx['data_sha'][:10]} | "
+        f"OldResults={old_results_env}"
+    )
+    return ctx
+
+
 def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
     """Stage 1: inventory Train.csv, exclude verified historical pilot tracks, and lock 3-fold split."""
     cfg = ctx["cfg"]
@@ -373,6 +458,7 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
     data_root = Path(ctx["data_root"])
     expected_pilot_count = int(p_cfg.get("expected_pilot_count", 261))
     is_full_strict = (cfg["run_mode"] == "full") and (not bool(p_cfg.get("allow_unverified_pilot", False)))
+    allow_seed_recon = bool(p_cfg.get("reconstruct_pilot_from_legacy_seed", False))
 
     pre_dedup_df, pre_excl_df, scan_meta = scan_tracks_pre_dedup(data_root, cfg)
     pilot_info = identify_pilot_tracks(
@@ -384,9 +470,13 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
         pre_dedup_df=pre_dedup_df,
         old_results_dir=ctx.get("old_results_dir"),
         require_expected_count=is_full_strict,
+        allow_seed_reconstruction=allow_seed_recon,
+    )
+    pilot_ok_for_full = bool(pilot_info["verified"]) or (
+        allow_seed_recon and pilot_info["status"] == "reconstructed_from_legacy_seed"
     )
     if is_full_strict and (
-        not pilot_info["verified"]
+        not pilot_ok_for_full
         or pilot_info["n_pilot"] != expected_pilot_count
         or not pilot_info["matches_expected_count"]
     ):

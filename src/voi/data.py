@@ -425,6 +425,7 @@ def identify_pilot_tracks(
     pre_dedup_df: pd.DataFrame | None = None,
     old_results_dir=None,
     require_expected_count: bool = False,
+    allow_seed_reconstruction: bool = False,
 ) -> dict:
     """Identify and strictly verify the historical pilot split=eval track IDs."""
     root = Path(root)
@@ -538,7 +539,7 @@ def identify_pilot_tracks(
                 "cannot mark verified for full mode."
             )
 
-    elif expected_pilot_sha:
+    elif expected_pilot_sha or allow_seed_reconstruction:
         legacy_cfg = {
             "split_seed": int(cfg.get("split_seed", 17)),
             "dev_fit_fraction": float(cfg.get("dev_fit_fraction", 0.15)),
@@ -554,15 +555,25 @@ def identify_pilot_tracks(
                 f"Expected exactly {int(expected_pilot_count)} unique reconstructed pilot tracks, got {len(pilot_ids)}"
             )
         pilot_sha = digest(pilot_ids)
-        if pilot_sha != expected_pilot_sha:
-            raise ValueError(
-                "Reconstructed historical split=eval checksum does not match expected_pilot_sha: "
-                f"got {pilot_sha}, expected {expected_pilot_sha}"
+        if expected_pilot_sha:
+            if pilot_sha != expected_pilot_sha:
+                raise ValueError(
+                    "Reconstructed historical split=eval checksum does not match expected_pilot_sha: "
+                    f"got {pilot_sha}, expected {expected_pilot_sha}"
+                )
+            source_tag = "reconstructed_and_verified"
+            status_tag = "verified_reconstructed"
+            verified_flag = True
+            anchor_sources.append("expected_pilot_sha")
+        else:
+            source_tag = "reconstructed_legacy_seed"
+            status_tag = "reconstructed_from_legacy_seed"
+            verified_flag = False
+            anchor_sources.append(f"legacy_seed_{legacy_cfg['split_seed']}")
+            warning_msg = (
+                "Pilot eval tracks reconstructed deterministically from legacy split_seed without external "
+                "old_results/expected_pilot_sha anchor."
             )
-        source_tag = "reconstructed_and_verified"
-        status_tag = "verified_reconstructed"
-        verified_flag = True
-        anchor_sources.append("expected_pilot_sha")
 
     else:
         return {
