@@ -38,6 +38,14 @@ def dataset_root(path):
     return matches[0].parent
 
 
+def read_manifest_csv(path) -> pd.DataFrame:
+    """Read manifest CSV with exact IEEE-754 float64 round-trip precision."""
+    major = int(str(pd.__version__).split(".", 1)[0])
+    if major >= 3:
+        return pd.read_csv(path, dtype={"track_id": str})
+    return pd.read_csv(path, dtype={"track_id": str}, float_precision="round_trip")
+
+
 def manifest(root, cfg, previous=None):
     csv_path = root / "Train.csv"
     header = pd.read_csv(csv_path, nrows=0).columns.tolist()
@@ -68,7 +76,7 @@ def manifest(root, cfg, previous=None):
         rows.append([cls, f"{cls:05d}_{track:05d}", frames[0][0], frames[15][0], frames[0][1]])
     table = pd.DataFrame(rows, columns=COLUMNS[:-1])
     if previous:
-        old = pd.read_csv(previous, dtype={"track_id": str})
+        old = read_manifest_csv(previous)
         key_cols = ["class_id", "track_id", "frame0", "frame15"]
         # Preserve the original order, membership and split, including older subsets.
         checked = old[[*key_cols, "split"]].merge(
@@ -424,12 +432,15 @@ def identify_pilot_tracks(
     source_tag = "none"
     status_tag = "unverified_missing_pilot_list"
     manifest_path_str: str | None = None
+    verified_flag = False
+    warning_msg: str | None = None
+    anchor_sources: list[str] = []
 
     if pilot_manifest_path:
         p_path = Path(pilot_manifest_path)
         if not p_path.is_file():
             raise FileNotFoundError(f"Historical pilot manifest not found: {p_path}")
-        old_df = pd.read_csv(p_path, dtype={"track_id": str})
+        old_df = read_manifest_csv(p_path)
         if "split" not in old_df.columns or "track_id" not in old_df.columns:
             raise ValueError(f"Historical manifest {p_path} must contain 'track_id' and 'split' columns")
         if old_df["track_id"].duplicated().any():
@@ -444,26 +455,56 @@ def identify_pilot_tracks(
                 f"got {len(pilot_ids)}"
             )
         pilot_sha = digest(pilot_ids)
-        if expected_pilot_sha and pilot_sha != expected_pilot_sha:
-            raise ValueError(
-                f"Historical pilot manifest checksum mismatch: got {pilot_sha}, expected {expected_pilot_sha}"
-            )
+        has_trusted_anchor = False
+        if expected_pilot_sha:
+            if pilot_sha != expected_pilot_sha:
+                raise ValueError(
+                    f"Historical pilot manifest checksum mismatch: got {pilot_sha}, expected {expected_pilot_sha}"
+                )
+            has_trusted_anchor = True
+            anchor_sources.append("expected_pilot_sha")
 
         if old_results_dir is not None:
             old_dir = Path(old_results_dir)
             prov_p = old_dir / "provenance.json"
-            if prov_p.is_file() and set(COLUMNS).issubset(old_df.columns):
-                old_prov = json.loads(prov_p.read_text(encoding="utf-8"))
-                if old_prov.get("manifest_sha") and digest(old_df[COLUMNS].to_dict("records")) != old_prov["manifest_sha"]:
-                    raise ValueError(
-                        f"Historical pilot manifest {p_path} does not match {prov_p} manifest_sha"
-                    )
             old_man_p = old_dir / "manifest.csv"
-            if old_man_p.is_file():
-                ref_df = pd.read_csv(old_man_p, dtype={"track_id": str})
-                ref_ids = sorted(ref_df[ref_df["split"].astype(str) == "eval"]["track_id"].astype(str).tolist())
-                if ref_ids != pilot_ids:
-                    raise ValueError(f"Pilot eval IDs in {p_path} differ from {old_man_p}")
+            if not (prov_p.is_file() and old_man_p.is_file()):
+                raise ValueError(
+                    f"Historical old_results directory {old_dir} must contain provenance.json and manifest.csv"
+                )
+            old_prov = json.loads(prov_p.read_text(encoding="utf-8"))
+            if not old_prov.get("manifest_sha"):
+                raise ValueError(f"Historical provenance {prov_p} is missing manifest_sha")
+            ref_df = read_manifest_csv(old_man_p)
+            if not set(COLUMNS).issubset(ref_df.columns):
+                raise ValueError(f"Historical manifest {old_man_p} is missing required columns {COLUMNS}")
+            if ref_df["track_id"].duplicated().any():
+                raise ValueError(f"Duplicate track_id in historical manifest {old_man_p}")
+            if digest(ref_df[COLUMNS].to_dict("records")) != old_prov["manifest_sha"]:
+                raise ValueError(
+                    f"Historical manifest {old_man_p} does not match {prov_p} manifest_sha"
+                )
+            ref_ids = sorted(ref_df[ref_df["split"].astype(str) == "eval"]["track_id"].astype(str).tolist())
+            if ref_ids != pilot_ids:
+                raise ValueError(f"Pilot eval IDs in {p_path} differ from {old_man_p}")
+            if set(COLUMNS).issubset(old_df.columns) and p_path.resolve() != old_man_p.resolve():
+                if len(old_df) != len(ref_df) or set(old_df["track_id"].astype(str)) != set(ref_df["track_id"].astype(str)):
+                    raise ValueError(f"Historical pilot manifest {p_path} membership differs from {old_man_p}")
+                old_aligned = old_df.set_index("track_id").reindex(ref_df["track_id"].astype(str))
+                for col in ("class_id", "frame0", "frame15", "split"):
+                    if not old_aligned[col].astype(str).reset_index(drop=True).equals(
+                        ref_df[col].astype(str).reset_index(drop=True)
+                    ):
+                        raise ValueError(f"Historical pilot manifest {p_path} column {col} differs from {old_man_p}")
+                if not np.allclose(
+                    old_aligned["log_roi_area"].astype(float).to_numpy(),
+                    ref_df["log_roi_area"].astype(float).to_numpy(),
+                    rtol=1e-9,
+                    atol=1e-12,
+                ):
+                    raise ValueError(f"Historical pilot manifest {p_path} log_roi_area differs from {old_man_p}")
+            has_trusted_anchor = True
+            anchor_sources.append("historical_run_provenance")
 
         if pre_dedup_df is not None:
             pre_idx = pre_dedup_df.set_index("track_id")
@@ -484,8 +525,18 @@ def identify_pilot_tracks(
                     raise ValueError(f"Pilot track {tid} frame15 path mismatch with Train.csv")
 
         source_tag = "historical_manifest"
-        status_tag = "verified_historical_manifest"
         manifest_path_str = str(p_path)
+        if has_trusted_anchor:
+            verified_flag = True
+            status_tag = "verified_historical_manifest"
+            warning_msg = None
+        else:
+            verified_flag = False
+            status_tag = "unverified_manifest_without_trusted_anchor"
+            warning_msg = (
+                "Pilot manifest supplied without expected_pilot_sha or verified old_results provenance.json; "
+                "cannot mark verified for full mode."
+            )
 
     elif expected_pilot_sha:
         legacy_cfg = {
@@ -510,12 +561,15 @@ def identify_pilot_tracks(
             )
         source_tag = "reconstructed_and_verified"
         status_tag = "verified_reconstructed"
+        verified_flag = True
+        anchor_sources.append("expected_pilot_sha")
 
     else:
         return {
             "verified": False,
             "source": "none",
             "status": "unverified_missing_pilot_list",
+            "anchor_sources": [],
             "manifest_path": None,
             "pilot_ids": [],
             "pilot_pixel_hashes": [],
@@ -552,9 +606,10 @@ def identify_pilot_tracks(
             })
 
     return {
-        "verified": True,
+        "verified": bool(verified_flag),
         "source": source_tag,
         "status": status_tag,
+        "anchor_sources": anchor_sources,
         "manifest_path": manifest_path_str,
         "pilot_ids": pilot_ids,
         "pilot_pixel_hashes": pilot_pixel_hashes,
@@ -562,7 +617,7 @@ def identify_pilot_tracks(
         "n_pilot": int(len(pilot_ids)),
         "pilot_ids_sha": digest(pilot_ids),
         "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
-        "warning": None,
+        "warning": warning_msg,
     }
 
 

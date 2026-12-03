@@ -1143,7 +1143,19 @@ class ProtocolTest(unittest.TestCase):
             self.assertFalse(unverified["verified"])
             self.assertEqual(unverified["n_pilot"], 0)
 
-            pilot_info = identify_pilot_tracks(root, cfg, pilot_manifest_path=synth["pilot_manifest_path"])
+            # Manifest without expected_pilot_sha or old_results_dir must remain unverified for full mode.
+            unanchored = identify_pilot_tracks(root, cfg, pilot_manifest_path=synth["pilot_manifest_path"])
+            self.assertFalse(unanchored["verified"])
+            self.assertEqual(unanchored["status"], "unverified_manifest_without_trusted_anchor")
+            self.assertEqual(unanchored["n_pilot"], 8)
+
+            from voi.data import digest
+            pilot_info = identify_pilot_tracks(
+                root,
+                cfg,
+                pilot_manifest_path=synth["pilot_manifest_path"],
+                expected_pilot_sha=digest(unanchored["pilot_ids"]),
+            )
             self.assertTrue(pilot_info["verified"])
             self.assertEqual(pilot_info["n_pilot"], 8)
 
@@ -1707,6 +1719,143 @@ class ProtocolTest(unittest.TestCase):
             res_tamper = run_pilot_clean_replay(root, prop_cfg, out_tamper, old_results_dir=old_out)
             self.assertEqual(res_tamper["status"], "pilot_artifacts_unavailable")
             self.assertIn("mismatch", res_tamper["reason"])
+
+    def test_review2_261_swapped_id_rejected_without_anchor_and_roundtrip_manifest_sha(self):
+        from voi.data import COLUMNS, digest, identify_pilot_tracks, read_manifest_csv, scan_tracks_pre_dedup
+        from voi.proposal_pipeline import (
+            _load_pilot_clean_logits,
+            make_proposal_config,
+            save_json,
+            stage0_setup_and_provenance,
+            stage1_inventory_pilot_and_lock,
+        )
+
+        cfg_path = Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml"
+        prop_cfg = make_proposal_config("full", cfg_path)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            old_dir = Path(d) / "old_results"
+            old_dir.mkdir(parents=True, exist_ok=True)
+            rows_csv = []
+            man_rows = []
+            # 300 tracks across 3 classes with 300 distinct ROI box sizes to exercise float64 round-trip precision.
+            for idx in range(300):
+                cls = idx % 3
+                trk = idx
+                tid = f"{cls:05d}_{trk:05d}"
+                (root / f"Train/{cls}").mkdir(parents=True, exist_ok=True)
+                w_box = 11 + (idx % 37)
+                h_box = 13 + (idx // 7)
+                for frame in (0, 15):
+                    nm = f"Train/{cls}/{tid}_{frame:05d}.png"
+                    arr = np.full((16, 16, 3), (idx * 17 + frame) % 256, dtype=np.uint8)
+                    arr[0, 0, 0] = idx % 256
+                    arr[0, 1, 1] = (idx // 256) % 256
+                    arr[0, 2, 2] = frame
+                    Image.fromarray(arr).save(root / nm)
+                    rows_csv.append((cls, nm, 2, 2, 2 + w_box, 2 + h_box))
+                sp = "eval" if idx < 261 else "train"
+                man_rows.append({
+                    "class_id": cls,
+                    "track_id": tid,
+                    "frame0": f"Train/{cls}/{tid}_00000.png",
+                    "frame15": f"Train/{cls}/{tid}_00015.png",
+                    "log_roi_area": float(np.log(float(w_box) * float(h_box))),
+                    "split": sp,
+                })
+
+            pd.DataFrame(rows_csv, columns=["ClassId", "Path", "Roi.X1", "Roi.Y1", "Roi.X2", "Roi.Y2"]).to_csv(
+                root / "Train.csv", index=False
+            )
+            orig_man = pd.DataFrame(man_rows, columns=COLUMNS)
+            orig_sha = digest(orig_man[COLUMNS].to_dict("records"))
+            orig_man.to_csv(old_dir / "manifest.csv", index=False)
+
+            # Verify read_manifest_csv preserves exact float64 round-trip SHA across all 300 ROI sizes.
+            roundtrip_man = read_manifest_csv(old_dir / "manifest.csv")
+            self.assertEqual(digest(roundtrip_man[COLUMNS].to_dict("records")), orig_sha)
+
+            # Build historical provenance, protocol, and dummy clean logits cache for replay check.
+            ckpt_sha = "abc123"
+            old_prov = {
+                "identity": "old_run_id",
+                "config_sha": "cfg_sha",
+                "manifest_sha": orig_sha,
+                "checkpoints": {"17": {"sha256": ckpt_sha}},
+            }
+            old_proto = {"config": {k: prop_cfg[k] for k in ("image_size", "crop", "normalize_mean", "normalize_std", "corruption_version")}}
+            save_json(old_dir / "provenance.json", old_prov)
+            save_json(old_dir / "protocol.json", old_proto)
+            cache_dir = old_dir / "cache/17"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            old_key = {
+                "run": old_prov["identity"],
+                "config": old_prov["config_sha"],
+                "split": orig_sha,
+                "seed": 17,
+                "checkpoint": ckpt_sha,
+                "corruption": prop_cfg["corruption_version"],
+                "features": "roi-lap-lc-v1",
+            }
+            rng = np.random.default_rng(5)
+            for frame in (0, 15):
+                k_hex = digest([old_key, frame, "clean"])
+                np.savez(cache_dir / f"{k_hex}.npz", key=k_hex, logits=rng.normal(size=(300, 43)).astype(np.float32), q=np.zeros((300, 3)))
+
+            # Check A: Valid 261 manifest + old_results succeeds in full mode AND cache replay without false SHA mismatch.
+            ctx_ok = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_ok",
+                config_path=cfg_path,
+                old_results_dir=old_dir,
+                pilot_manifest_path=old_dir / "manifest.csv",
+                device_str="cpu",
+            )
+            s1_ok = stage1_inventory_pilot_and_lock(ctx_ok)
+            self.assertTrue(s1_ok["pilot_info"]["verified"])
+            self.assertEqual(s1_ok["pilot_info"]["n_pilot"], 261)
+            loaded_logits, mode_tag = _load_pilot_clean_logits(root, roundtrip_man, prop_cfg, old_dir, None, torch.device("cpu"))
+            self.assertEqual(mode_tag, "reused_historical_logits")
+            self.assertIsNotNone(loaded_logits)
+
+            # Check B: Swap 1 eval ID with 1 train ID (still 261 eval IDs!) and pass ONLY pilot_manifest_path (no sha, no old_results):
+            # identify_pilot_tracks MUST return verified=False and full stage1 MUST reject it.
+            swapped = orig_man.copy()
+            swapped.loc[0, "split"] = "train"
+            swapped.loc[261, "split"] = "eval"
+            swapped_path = Path(d) / "swapped_261.csv"
+            swapped.to_csv(swapped_path, index=False)
+
+            pre_df, _, _ = scan_tracks_pre_dedup(root, prop_cfg)
+            info_swapped = identify_pilot_tracks(
+                root, prop_cfg, pilot_manifest_path=swapped_path, pre_dedup_df=pre_df, require_expected_count=True
+            )
+            self.assertFalse(info_swapped["verified"])
+            self.assertEqual(info_swapped["status"], "unverified_manifest_without_trusted_anchor")
+
+            ctx_unanchored = stage0_setup_and_provenance(
+                run_mode="full",
+                data_path=root,
+                out_dir=Path(d) / "out_unanchored",
+                config_path=cfg_path,
+                pilot_manifest_path=swapped_path,
+                device_str="cpu",
+            )
+            with self.assertRaisesRegex(ValueError, "VOI_PILOT_IDS_SHA"):
+                stage1_inventory_pilot_and_lock(ctx_unanchored)
+
+            # Check C: With expected_pilot_sha or old_results_dir, swapped 261 manifest is also explicitly rejected.
+            orig_eval_sha = digest(sorted(orig_man[orig_man["split"] == "eval"]["track_id"].tolist()))
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                identify_pilot_tracks(
+                    root, prop_cfg, pilot_manifest_path=swapped_path, expected_pilot_sha=orig_eval_sha, require_expected_count=True
+                )
+            with self.assertRaisesRegex(ValueError, "differ from"):
+                identify_pilot_tracks(
+                    root, prop_cfg, pilot_manifest_path=swapped_path, old_results_dir=old_dir, require_expected_count=True
+                )
 
 
 if __name__ == "__main__":

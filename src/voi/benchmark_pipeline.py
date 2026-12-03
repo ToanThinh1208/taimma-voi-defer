@@ -15,7 +15,7 @@ import yaml
 
 from .backbone import cached_frames, checkpoint_meta, make_model, prepare_model
 from .benchmark import Online, evaluate
-from .data import COLUMNS, CONDITIONS, OOD, digest, file_hash
+from .data import COLUMNS, CONDITIONS, OOD, digest, file_hash, read_manifest_csv
 from .fixed_budget import BASELINE_GIT_SHA, PRIMARY_BUDGET, PRIMARY_FUSION, TABLE2_POLICIES, budget_k
 from .fusion import FUSION_MODES, tune_fusion_tau
 from .policies import Rule, budget_rule, offline_outcomes
@@ -141,7 +141,7 @@ def _validate_old_results_for_cache(old_results: Path, table: pd.DataFrame, cfg:
 
     old_prov = json.loads(prov_path.read_text(encoding="utf-8"))
     old_proto = json.loads(proto_path.read_text(encoding="utf-8"))
-    old_manifest = pd.read_csv(man_path, dtype={"track_id": str})
+    old_manifest = read_manifest_csv(man_path)
 
     for col in COLUMNS:
         if col not in old_manifest.columns:

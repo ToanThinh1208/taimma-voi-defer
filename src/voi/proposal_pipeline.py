@@ -37,6 +37,7 @@ from .data import (
     identify_pilot_tracks,
     inventory_tracks,
     manifest as legacy_manifest,
+    read_manifest_csv,
     roi_crop_correlation,
     scan_tracks_pre_dedup,
 )
@@ -390,8 +391,10 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
         or not pilot_info["matches_expected_count"]
     ):
         raise ValueError(
-            f"Full mode requires verified historical pilot exclusion list of exact count {expected_pilot_count}; "
-            f"got verified={pilot_info['verified']}, n_pilot={pilot_info['n_pilot']}."
+            f"Full mode requires verified historical pilot exclusion list of exact count {expected_pilot_count} "
+            "anchored by --pilot-ids-sha (VOI_PILOT_IDS_SHA) or a verified --old-results (VOI_OLD_RESULTS) "
+            f"directory with provenance.json; got verified={pilot_info['verified']}, "
+            f"status={pilot_info['status']}, n_pilot={pilot_info['n_pilot']}."
         )
 
     manifest_df, all_exclusions_df, rare_df, split_summary = build_proposal_manifest(
@@ -500,7 +503,7 @@ def _load_pilot_clean_logits(
         old_man_path = old_results_dir / "manifest.csv"
         if not old_man_path.is_file():
             return None, "missing_historical_manifest"
-        old_man = pd.read_csv(old_man_path, dtype={"track_id": str})
+        old_man = read_manifest_csv(old_man_path)
         if not set(COLUMNS).issubset(old_man.columns):
             return None, "invalid_historical_manifest_columns"
         old_man_sha = digest(old_man[COLUMNS].to_dict("records"))
@@ -614,7 +617,7 @@ def run_pilot_clean_replay(
         save_json(pilot_dir / "pilot_status.json", status)
         return status
 
-    pilot_man = pd.read_csv(man_path, dtype={"track_id": str})
+    pilot_man = read_manifest_csv(man_path)
     required_cols = {"class_id", "track_id", "frame0", "frame15", "log_roi_area", "split"}
     if not required_cols.issubset(pilot_man.columns):
         status = {"status": "pilot_artifacts_unavailable", "reason": "invalid_pilot_manifest_columns"}
@@ -796,7 +799,7 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     cfg = json.loads((work_dir / "locked_config.json").read_text(encoding="utf-8"))
     prov = json.loads((work_dir / "provenance.json").read_text(encoding="utf-8"))
     lock = json.loads((work_dir / "protocol_lock.json").read_text(encoding="utf-8"))
-    manifest_df = pd.read_csv(work_dir / "manifest.csv", dtype={"track_id": str})
+    manifest_df = read_manifest_csv(work_dir / "manifest.csv")
 
     lock_sha = lock["protocol_lock_sha"]
     fold_dir = work_dir / "folds" / f"fold_{int(fold_id)}"
