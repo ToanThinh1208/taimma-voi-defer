@@ -391,13 +391,46 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
-    parser.add_argument("--out", default="results")
+    parser.add_argument("--mode", choices=["legacy", "proposal"], default="legacy")
+    parser.add_argument("--run-mode", choices=["smoke_test", "full"], default="smoke_test")
+    parser.add_argument("--smoke-data-mode", choices=["synthetic", "dataset"], default="synthetic")
+    parser.add_argument("--data", default=None)
+    parser.add_argument("--out", default=None)
     parser.add_argument("--config", default=REPO / "configs/gtsrb.yaml")
     parser.add_argument("--checkpoints")
     parser.add_argument("--manifest", dest="previous")
+    parser.add_argument("--old-results", dest="old_results")
+    parser.add_argument("--pilot-manifest", dest="pilot_manifest")
+    parser.add_argument("--pilot-ids-sha", dest="pilot_ids_sha")
+    parser.add_argument("--allow-unverified-pilot", action="store_true")
     parser.add_argument("--device")
-    run(**vars(parser.parse_args()))
+    args = parser.parse_args()
+    if args.mode == "proposal":
+        from .proposal_pipeline import run_proposal_all
+
+        run_proposal_all(
+            data_path=args.data,
+            out_dir=args.out,
+            config_path=args.config,
+            run_mode=args.run_mode,
+            smoke_data_mode=args.smoke_data_mode,
+            old_results_dir=args.old_results,
+            pilot_manifest_path=args.pilot_manifest or args.previous,
+            pilot_ids_sha=args.pilot_ids_sha,
+            allow_unverified_pilot=args.allow_unverified_pilot,
+            device_str=args.device,
+        )
+        return
+    if not args.data:
+        parser.error("--data is required in legacy mode")
+    run(
+        data=args.data,
+        out=args.out or "results",
+        config=args.config,
+        checkpoints=args.checkpoints,
+        previous=args.previous,
+        device=args.device,
+    )
 
 
 if __name__ == "__main__":

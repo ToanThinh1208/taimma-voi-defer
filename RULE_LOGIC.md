@@ -1,44 +1,53 @@
-# Quy tắc quyết định và cách kiểm chứng
+# Quy tắc quyết định và giao thức thực nghiệm (Proposal TAIMMA GTSRB)
 
-## Dữ liệu và backbone
+Tài liệu này mô tả giao thức chuẩn cho đề xuất *“Biển báo nào đáng được xem thêm một khung hình?”* (tham chiếu commit `054b63227295ec4118e7765836a35896b1d74fea` trên nhánh `main`), cùng các điểm tương thích ngược với luồng cũ (`--mode legacy`).
 
-- Đọc nhãn, đường dẫn và bounding box ROI (`Roi.X1`, `Roi.Y1`, `Roi.X2`, `Roi.Y2`) từ `Train.csv`. Tên ảnh chứa bộ ba class, track và frame. Mỗi track phải có đúng một Frame-0 và một Frame-15, với `Roi.X2 > Roi.X1` và `Roi.Y2 > Roi.Y1`. Lưu `log_roi_area` của Frame-0 vào `manifest.csv`.
-- Chia 4 tập tách biệt theo `(class_id, track_id)` trong từng lớp: `train` (~50%), `dev_fit` (15%), `dev_cal` (15%), `eval` (20%). Tất cả seed dùng cùng manifest. Khi truyền manifest cũ, giữ tập track, thứ tự và split của nó sau khi đối chiếu với CSV. Tập Test chính thức trên Kaggle chỉ có ảnh rời nên evaluation dùng `eval` tách từ `Train`.
-- Resize toàn ảnh về 64×64 theo mặc định, chuẩn hóa ImageNet, ResNet18 có 43 đầu ra. Fine-tune trên hai frame sạch của phần `train` (tách thêm `train_val` 15% theo track để early stopping), áp dụng augmentation nhẹ an toàn cho biển báo trên `tr_fit` (`RandomAffine` ±10°, dịch ±8%, scale 0.9–1.1, `ColorJitter`, không lật ngang) và `label_smoothing = 0.05`, dùng `batch_size = 32`, `epochs = 100`, `AdamW(lr=3e-4, weight_decay=1e-4)`, `CosineAnnealingLR`, AMP trên CUDA và `patience = 8`. Đóng băng backbone sau khi train. Checkpoint ngoài phải chứa `state_dict` và `meta` khớp `checkpoint_meta()`.
-- Cache logits batch 1 theo frame và kiểu ảnh. Gaussian blur áp dụng sau resize để ghép 4 điều kiện in-distribution (`clean_clean`, `blur_clean`, `clean_blur`, `blur_blur`). Motion blur ngang chỉ dùng cho OOD (`motion_clean`) trên Frame-0. Khóa cache gồm cấu hình, manifest, nội dung ảnh, mã nguồn, seed, SHA checkpoint, runtime, `corruption_version` và phiên bản đặc trưng `roi-lap-lc-v1`.
+## 1. Kiểm kê dữ liệu, tách pilot và khóa 3 fold ngoài (`src/voi/data.py`)
 
-## Hai quyết định trên một track
+- **Kiểm kê toàn bộ `Train.csv` (`inventory_tracks`)**: đọc tất cả dòng mà không dừng toàn cục khi gặp một cặp thiếu. Phân tách rõ từng loại trừ theo nhóm nguyên nhân:
+  - `identity_conflict`: đường dẫn bất thường, `ClassId` không khớp tên file/thư mục cha, hoặc trùng frame trong CSV.
+  - `invalid_roi`: tọa độ ROI không hữu hạn hoặc `Roi.X2 <= Roi.X1` / `Roi.Y2 <= Roi.Y1`.
+  - `missing_pair`: thiếu Frame-0 hoặc Frame-15 trong CSV hoặc trên đĩa, hoặc ảnh không đọc được.
+  - `duplicate_image_content`: trùng hash pixel RGB gốc (trước resize) của Frame-0 hoặc Frame-15 giữa các track.
+- **Diện tích ROI & crop**: lưu `log_roi_area = log((X2 - X1) * (Y2 - Y1))` của Frame-0 với `roi_source = "train_csv_gt_bbox"`, cùng kích thước ảnh Frame-0 trước resize (`frame0_width`, `frame0_height`) và `log_crop_area = log(W * H)`. Ghi tương quan Pearson và Spearman giữa `log_roi_area` và `log_crop_area` trên tập toàn bộ hợp lệ, tập pilot và pool mới.
+- **Loại tập pilot lịch sử (261 biển)**: lấy đúng các track có `split == "eval"` từ manifest lịch sử (`identify_pilot_tracks`) hoặc tái tạo theo commit/seed cũ kèm đối chiếu checksum `pilot_ids_sha` — tuyệt đối không chọn bừa lại 261 biển chỉ vì trùng số lượng. Loại thêm mọi track có nội dung ảnh trùng với pilot.
+- **3 fold ngoài độc lập (`build_proposal_manifest`)**: chia toàn bộ pool hợp lệ còn lại thành 3 fold ngoài (`outer_fold` ∈ `{0, 1, 2}`) phân tầng theo `class_id` (lệch kích thước tổng ≤ 1, ví dụ 333/333/334 cho N = 1.000 cho quota `33/33/33`). Trong mỗi lượt `f`:
+  - `fold_{f}_role == "test"` cho `outer_fold == f`.
+  - 2 fold còn lại chia ~70% backbone (`backbone_train` + `backbone_val` theo `train_val_fraction = 0.15`), 15% `dev_fit` và 15% `dev_cal`.
+  - Lớp hiếm (1–4 track ngoài test) được ưu tiên phủ ở `backbone_train`/`backbone_val` và mọi `(fold, class_id)` có vai trò bằng 0 được ghi công khai vào `rare_class_exceptions.csv` trước khi train hoặc xem kết quả.
+- **Khóa phá hòa vô danh (`anonymous_tie_key`)**: mỗi track được cấp một chuỗi 16-hex cố định từ `HMAC-SHA256(tie_break_seed, track_id)`, độc lập hoàn toàn với lớp, thứ tự CSV và điểm số. Dùng chung khóa này trong `dev_cal`, đánh giá top-k offline (`fixed_budget.py`) và replay online (`policies.py`).
 
-1. Đọc Frame-0 và tính logits (ngoại trừ baseline `frame15` chỉ đọc Frame-15). Vector rẻ `x` gồm `[max_prob, margin, norm_entropy]` với `norm_entropy = H(p) / log(43)`.
-2. Gate dự đoán giá trị mua từ `x` và áp ngưỡng đã khóa. Khi mua, tính vector `q` trên Frame-0 gồm `[log_roi_area, laplacian_var, local_contrast]`.
-3. Router Ridge `g0(x)` hoặc `g1(x, q)` ước lượng lợi ích `u` khi đọc thêm Frame-15. Đọc Frame-15 khi giá trị dự đoán **lớn hơn** ngưỡng defer (`λ·c2` hoặc `defer_cutoff` cho `gate_rq2`).
-4. Sau defer, chọn lớp có tổng hai logits lớn nhất (`logits0 + logits15`). Khi exit sớm, dùng `argmax(logits0)`.
+## 2. Bộ 10 router Frame-0 & mục tiêu học (`src/voi/routers.py`)
 
-## Nhãn học, cross-fit trên dev_fit và chọn siêu tham số
+Từ Frame-0 (tách biệt hoàn toàn khỏi nhãn và Frame-15 qua `extract_frame0_features`), gọi `P = max_prob`, `M = margin` (chênh top-2), `H = norm_entropy = entropy / log(43)`, `A = log_roi_area`, `C = log_crop_area`, `z0` là logits Frame-0:
 
-- Gọi `u = 1[fusion đúng] − 1[Frame-0 đúng]` (`gain`).
-- Trên `dev_fit` (ảnh backbone chưa từng thấy khi train), dùng cross-fit `GroupKFold` 3 fold theo `track_id` để fit lại `StandardScaler` + `g0` + `g1` trong từng fold, tạo nhãn VOI ngoài fold: `v = (d1 − d0) × (u − λ·c2)`.
-- `g1(x, q)` dùng đặc trưng `x`, `q` và các tích tương tác chéo `x × q` (không có `x²`); `gate(x)` dùng đa thức bậc 2 của `x` (`x` và các cặp `x_i·x_j`) để học vùng bất định không đơn điệu như `window`. Tất cả bộ định tuyến tuyến tính và `mlp_u` được biên dịch sang suy luận NumPy thuần (`FastLinear` / `FastMLP`) nhằm loại bỏ overhead batch-1 khi chạy online.
-- Fit `gate` (Ridge dự đoán `v` từ đa thức bậc 2 của `x`), `mlp_u` (MLPRegressor trực tiếp học `u` từ `x`, fit 1 lần mỗi seed), `g1_roi` (Ridge học `u` từ `x + log_roi_area`), rồi refit `g0` và `g1` trên toàn `dev_fit`.
-- Trên `dev_cal`, chọn cặp `(λ, α)` từ `lambda_grid × alpha_grid`: ưu tiên các cặp đạt chi phí ước lượng không vượt chi phí thêm của `confidence@10%` và tối đa accuracy trên `dev_cal` (nếu chưa có cặp khả thi thì giảm thiểu độ vượt ngân sách).
+- **Đối chứng & chuẩn không học**:
+  - `Random (kỳ vọng)`: kỳ vọng chọn đều `k` trong `N` biển.
+  - `Confidence`: điểm ưu tiên `-P` (`1 - P` đồng hạng).
+  - `Margin`: điểm ưu tiên `-M` (`1 - M` đồng hạng) — **đối thủ chính**.
+  - `Max-logit chuẩn hóa`: `-max(z0) / max(||z0||_2, 1e-12)`.
+- **7 biến thể Ridge (`StandardScaler` + `Ridge(alpha)` biên dịch thành `FastLinear`)** học đích `g = 1[Mean Fusion đúng] - 1[Frame-0 đúng] ∈ {-1, 0, +1}` trên `dev_fit` `clean_clean`:
+  - `g0` (`Ridge xác suất`): `[P, M, H]`
+  - `g1_roi` (`Ridge + ROI`): `[P, M, H, A]` — **ứng viên chính** (chỉ dùng hộp Frame-0, **không** tính Laplacian hay local contrast).
+  - `ridge_roi_only` (`Ridge chỉ ROI`): `[A]`
+  - `ridge_crop` (`Ridge + crop`): `[P, M, H, C]`
+  - `ridge_no_p` (`Ridge bỏ P`): `[M, H]`
+  - `ridge_no_m` (`Ridge bỏ M`): `[P, H]`
+  - `ridge_no_h` (`Ridge bỏ H`): `[P, M]`
+- Mỗi biến thể tự chọn riêng `alpha ∈ {0.1, 1.0, 10.0, 100.0}` bằng accuracy top-10% trên `dev_cal` `clean_clean` (quy tắc đồng hạng khóa cứng: chọn `alpha` nhỏ nhất).
 
-## Hiệu chỉnh chi phí và khóa chính sách trên dev_cal
+## 3. Huấn luyện 3 fold và gắn danh tính cache (`src/voi/backbone.py`, `src/voi/proposal_pipeline.py`)
 
-- Đo chi phí batch 1 trên các track lấy từ `dev_fit` với thứ tự biến thể ngẫu nhiên theo seed: `gate` (phí chạy gate probe), `quality` (phí tính `q` + chạy `g1` trừ `g0`), `defer` (phí đọc + suy luận Frame-15).
-- **RQ1 (so ở cùng số lần mua)**: Khóa `gate` trong ngân sách `acquire_budget = 10%` trên `dev_cal` với sàn `λ·c_q`. Khóa `single`, `window` (tìm tâm trên 21 phân vị tối đa tổng `v − λ·c_q`), `random_acquire` theo đúng số lượt mua thực tế của `gate`, cùng `gate_no_qcost` (ablation bỏ sàn `c_q`). Xuất thêm bảng độ nhạy `rq1_sensitivity.csv` cho các mức ngân sách `[5%, 10%, 15%, 25%]` từ cache.
-- **RQ2 (so ở latency của Confidence 10%)**: Khóa `confidence`, `entropy`, `mlp_u`, `random_defer` tại mức chuyển tiếp `defer_budget = 10%` trên `dev_cal`. Đo lặp `cal_timing_repeats` lần trên `dev_cal` để chốt latency mục tiêu và dung sai, và lưu cache `latency_cal.json` để đảm bảo resume khớp tuyệt đối `protocol.json`. Khóa `gate_rq2` ưu tiên giữ nguyên `defer_cutoff = λ·c2` (đồng bộ với nhãn `v`) trong ngân sách chi phí của `confidence@10%`, chỉ siết ngưỡng nếu ngân sách chưa khả thi. Xuất thêm `rq2_sensitivity.csv` mô tả đường cong deferral ở `[5%, 10%, 15%, 25%]` từ cache.
-- Baseline `frame15` chỉ đọc và suy luận 1 khung hình (`Frame-15`), nên không bị tính phí đọc thêm khung thứ 2 trong `cost_ms_est` hay công thức tiết kiệm.
-- Đầy đủ nhóm đối chứng: `frame0`, `frame15`, `always_both`, `confidence`, `entropy`, `ridge_basic` (`g0`), `mlp_u`, `random_defer`, `g0_roi`, `always_acquire` (`g1`), `single`, `window`, `random_acquire`, `gate_no_qcost`, `gate`, `gate_rq2`.
-- **Oracle trên `dev_cal`**: Chọn nhánh `d0` hoặc `d1` từng track tối đa tổng số đúng dưới ngân sách chi phí ước lượng của `confidence@10%` (tính cả phí gate, mua và chuyển tiếp), trừ `λ·c_q` khi tính `oracle_net_gain`. Nếu mức cải thiện lớn nhất của oracle (so với `g0` và `confidence@10%`) nhỏ hơn 1 điểm phần trăm, hoàn tất đo điều kiện chính của seed hiện tại rồi dừng mở rộng.
+- Dùng chung kiến trúc `ResNet-18` (khởi tạo ImageNet, resize `64×64`, augmentation `RandomAffine` + `ColorJitter`, `label_smoothing = 0.05`, `AdamW`, `CosineAnnealingLR`, AMP trên CUDA, early stopping `patience = 8` trên `backbone_val` sạch, cùng `primary_seed = 17` cho cả 3 fold).
+- Trên Kaggle T4×2, worker chạy song song 2 fold trên `cuda:0` và `cuda:1` rồi giao fold còn lại cho GPU rảnh; trên 1 GPU chạy tuần tự.
+- Mọi `checkpoint.pt` và file `.npz` cache `(frame, corruption)` đều gắn chặt với `fold`, tập `train/val`, `row_order_sha`, `code_sha`, `config_sha`, `data_sha` và `protocol_lock_sha`; từ chối ngay nếu nạp nhầm fold hoặc artifact của tập pilot.
+- Ghi `fold_done.json` chỉ sau khi xác minh đủ 6 tệp đầu ra của fold, cho phép resume an toàn nếu Kaggle hết giờ.
 
-## Đo online và xuất báo cáo
+## 4. Đánh giá RQ1, RQ2, Bootstrap ngoài mẫu và RQ3 online (`src/voi/fixed_budget.py`, `src/voi/report.py`, `src/voi/policies.py`, `src/voi/benchmark.py`)
 
-- Chạy lại từ đường dẫn ảnh gốc trên `eval` theo batch 1, đảo thứ tự track và policy theo seed, đồng bộ CUDA ở hai đầu đồng hồ. Đối chiếu chặt `(acquire, defer, prediction, n_quality, n_read15)` với replay từ cache.
-- Lưu phân rã quyết định `added_defer`, `cancelled_defer`, `fixed_error`, `introduced_error` và đếm số track bất đồng độc lập có `v > 0` / `v < 0`.
-- Bootstrap ghép cặp 10.000 lần theo `track_id` cho từng `(seed, condition)` và bảng gộp đồng trọng số 4 điều kiện ID (`id_pooled`, gộp theo `track_id` trước khi lấy mẫu bootstrap). Báo `accuracy`, `macro_f1`, CI 95%, hiệu chỉnh đa kiểm định `Holm–Bonferroni`, xấp xỉ tiết kiệm vs đo thực tế, độ nhạy bỏ 1 track, `peak_vram_mb` và `gpu_hours`.
-
-## Benchmark cố định ngân sách top-k và Mean Fusion
-
-- **Khóa Mean Fusion & chọn `alpha` riêng cho `ridge_basic`** (`src/voi/routers.py::select_zero_cost_routers`): fit `g0` trên `dev_fit` theo nhãn `1[Mean Fusion đúng] − 1[Frame-0 đúng]`. Chọn `alpha_g0` riêng trên `dev_cal` theo accuracy top-10% gộp đồng trọng số qua từng điều kiện (không dùng tiêu chí `g1_roi`), lưu `alpha_g0`, `seed` và `fusion_mode`.
-- **So cùng top-k (`k = round(0.10 · N)`)** (`src/voi/fixed_budget.py`): chọn đúng `k` track (ví dụ `k = 26` trên `N = 261`) riêng cho từng seed và điều kiện bằng điểm Frame-0 (`-max_prob`, `-margin`, `g0_mean`); phá hòa bằng hash SHA-256 cố định của `track_id`, độc lập hoàn toàn với nhãn và Frame-15. Báo thêm `Random (kỳ vọng)` với xác suất chọn `k/N` và `Oracle` chọn `k` gain thật lớn nhất.
-- **Bootstrap ghép cặp theo track & trạng thái xác nhận** (`src/voi/report.py::paired_fixed_budget_bootstrap`, `src/voi/benchmark_pipeline.py`): dùng chung 10.000 mẫu bootstrap theo `track_id` cho mọi policy, seed và điều kiện, xếp hạng lại top-k trong từng mẫu bootstrap, tính trực tiếp `Margin−Confidence` và `Ridge−Margin` (CI 95% có điều kiện trên 3 backbone). Ghi rõ `eval_role` (`exploratory` vs `confirmatory`) trong `manifest.csv` và khóa `protocol_lock.json` trước khi mở nhãn tập xác nhận. Mốc kết quả cũ là commit `e357f23906ac1623b1a6ab7634814ee2534a0747`.
+- **RQ1 (top-k cố định theo fold)**: đánh giá `k = round(0.10 · N_f)` trên ảnh sạch (tất cả 10 router + Random + Oracle), sensitivity `[5%, 10%, 25%]` trên sạch, và độ bền 4 router chính (`confidence`, `margin`, `g0`, `g1_roi`) trên 3 điều kiện Gaussian (`blur_clean`, `clean_blur`, `blur_blur`) + 2 motion (`motion_clean`, `clean_motion`). Kiểm tra bất biến `k=0`, `k=N`, `|only_A| == |only_B|`, `Δacc == (Σ g_onlyA - Σ g_onlyB)/N`, và bất biến khi hoán đổi nhãn/`Frame-15`.
+- **RQ2 (hai cận Oracle)**: trên hai cặp cùng Frame-0 (`clean_clean ↔ clean_blur` và `blur_clean ↔ blur_blur`), kiểm tra đồng nhất F0, tính `Oracle riêng` (chọn `k` theo `g` từng trạng thái) và `Oracle chung` (chọn `k` theo `0.5*(g_A + g_B)`), đảm bảo `Oracle riêng >= Oracle chung >= router`.
+- **Bootstrap ngoài mẫu (`paired_oof_bootstrap`, `paired_rq2_oracle_bootstrap`)**: gộp các fold **theo đúng số biển `N = Σ N_f`** (không lấy trung bình đều 3 fold nếu kích thước khác). Lấy 10.000 mẫu bootstrap phân tầng theo fold, dùng chung chỉ số mẫu qua mọi phương pháp và điều kiện.
+  - CI chính giữ cố định quyết định top-k; báo thêm CI độ nhạy khi xếp lại top-k trong từng mẫu; hai Oracle luôn được chọn lại trong mỗi mẫu bootstrap.
+  - Phép kiểm chính H1 (`g1_roi − Margin` trên `clean_clean` @ 10%) được hỗ trợ nếu cận dưới CI 95% `> 0`; đối chiếu riêng với mốc `+1 điểm %`. Họ tương phản phụ hiệu chỉnh theo `Holm–Bonferroni`.
+- **RQ3 (replay online batch 1)**: dùng ngưỡng 10% khóa trên `dev_cal` sạch với cùng hàm chấm điểm và khóa phá hòa vô danh (đảm bảo parity 100% với replay offline cùng ngưỡng; không ép online tiêu đúng `k` trên tập test). So `F0 only`, `F15 only` (1 lượt CNN, 0% đúng kịp ở Mốc 0), `Always Both` (2 lượt CNN, 0% đúng kịp ở Mốc 0) với 4 router trên một GPU rảnh (không dùng lại latency của tập pilot).

@@ -1,5 +1,6 @@
 """Build split-safe track pairs from Kaggle Train.csv."""
 import hashlib
+import hmac
 import json
 import re
 from pathlib import Path
@@ -10,10 +11,12 @@ from PIL import Image, ImageFilter
 
 PAIR = re.compile(r"(\d+)_(\d+)_(\d+)\.(png|ppm|jpg|jpeg)", re.I)
 COLUMNS = ["class_id", "track_id", "frame0", "frame15", "log_roi_area", "split"]
+ROI_SOURCE_GT = "train_csv_gt_bbox"
 CONDITIONS = {"clean_clean": ("clean", "clean"), "blur_clean": ("gaussian", "clean"),
               "clean_blur": ("clean", "gaussian"), "blur_blur": ("gaussian", "gaussian")}
 OOD = {"motion_clean": ("motion", "clean"), "clean_motion": ("clean", "motion")}
 ROI_COLS = ["Roi.X1", "Roi.Y1", "Roi.X2", "Roi.Y2"]
+INNER_ROLES = ("backbone_train", "backbone_val", "dev_fit", "dev_cal")
 
 
 def digest(value):
@@ -137,3 +140,488 @@ def quality(im, log_roi_area, window=7):
     mean_sq = _box_mean(y * y, window)
     local_contrast = float(np.sqrt(np.maximum(0.0, mean_sq - mean * mean)).mean())
     return np.array([float(log_roi_area), laplacian_var, local_contrast], dtype=np.float64)
+
+
+def pixel_content_hash(path: Path) -> tuple[str, int, int]:
+    """Hash raw decoded RGB pixel bytes + original (width, height) before resize."""
+    with Image.open(path) as src:
+        w, h = src.size
+        im = src.convert("RGB")
+        h_obj = hashlib.sha256(f"{w}x{h}:".encode("utf-8"))
+        h_obj.update(im.tobytes())
+    return h_obj.hexdigest(), int(w), int(h)
+
+
+def anonymous_tie_key(track_id: str, seed: int) -> str:
+    """Deterministic label-, order-, and score-independent 16-hex tie-break key per track."""
+    return hmac.new(
+        str(seed).encode("utf-8"),
+        str(track_id).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def roi_crop_correlation(df: pd.DataFrame, subset_name: str) -> dict:
+    """Compute Pearson and Spearman correlations between log_roi_area and log_crop_area."""
+    n = int(len(df))
+    if n < 2 or "log_roi_area" not in df.columns or "log_crop_area" not in df.columns:
+        return {"subset": subset_name, "n": n, "pearson_r": None, "spearman_r": None}
+    roi = pd.to_numeric(df["log_roi_area"], errors="coerce")
+    crop = pd.to_numeric(df["log_crop_area"], errors="coerce")
+    valid = roi.notna() & crop.notna()
+    roi_v = roi[valid]
+    crop_v = crop[valid]
+    if len(roi_v) < 2 or roi_v.nunique() < 2 or crop_v.nunique() < 2:
+        return {"subset": subset_name, "n": int(len(roi_v)), "pearson_r": None, "spearman_r": None}
+    pearson_r = float(roi_v.corr(crop_v, method="pearson"))
+    spearman_r = float(roi_v.corr(crop_v, method="spearman"))
+    return {
+        "subset": subset_name,
+        "n": int(len(roi_v)),
+        "pearson_r": pearson_r if np.isfinite(pearson_r) else None,
+        "spearman_r": spearman_r if np.isfinite(spearman_r) else None,
+    }
+
+
+def inventory_tracks(root: Path, cfg: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Inventory all tracks in Train.csv without aborting on missing/invalid entries.
+
+    Returns (valid_df, exclusions_df, class_counts_df, summary_dict).
+    """
+    del cfg  # Reserved for future preprocessing checks; inventory inspects raw CSV/images.
+    root = Path(root)
+    csv_path = root / "Train.csv"
+    header = pd.read_csv(csv_path, nrows=0).columns.tolist()
+    required = ["ClassId", "Path", *ROI_COLS]
+    missing_cols = [c for c in required if c not in header]
+    if missing_cols:
+        raise ValueError(f"Missing required Train.csv columns: {missing_cols}")
+
+    source = pd.read_csv(csv_path, usecols=required)
+    raw_tracks: dict[tuple[int, int], dict] = {}
+    exclusions: list[dict] = []
+    raw_class_tracks: dict[int, set[str]] = {}
+
+    for row_idx, (label, name, x1, y1, x2, y2) in enumerate(source[required].itertuples(index=False, name=None)):
+        name_str = str(name)
+        path = Path(name_str)
+        match = PAIR.fullmatch(path.name)
+        if not match or path.is_absolute() or ".." in path.parts:
+            exclusions.append({
+                "track_id": f"row_{row_idx}",
+                "class_id": int(label) if np.isfinite(label) else -1,
+                "reason": "invalid_path",
+                "category": "identity_conflict",
+                "detail": name_str,
+            })
+            continue
+
+        cls, track, frame = map(int, match.groups()[:3])
+        tid = f"{cls:05d}_{track:05d}"
+        if 0 <= cls < 43:
+            raw_class_tracks.setdefault(cls, set()).add(tid)
+
+        if not (0 <= cls < 43):
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": "invalid_class_id",
+                "category": "identity_conflict",
+                "detail": name_str,
+            })
+            raw_tracks.setdefault((cls, track), {"bad": []})["bad"].append("invalid_class_id")
+            continue
+
+        try:
+            parent_cls = int(path.parent.name)
+        except ValueError:
+            parent_cls = -1
+
+        if cls != int(label) or parent_cls != cls:
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": "label_mismatch" if cls != int(label) else "parent_dir_mismatch",
+                "category": "identity_conflict",
+                "detail": f"label={label}, path={name_str}",
+            })
+            raw_tracks.setdefault((cls, track), {"bad": []})["bad"].append("identity_conflict")
+            continue
+
+        if not (np.isfinite(x1) and np.isfinite(y1) and np.isfinite(x2) and np.isfinite(y2)) or x2 <= x1 or y2 <= y1:
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": "invalid_roi",
+                "category": "invalid_roi",
+                "detail": f"frame={frame}, box=({x1},{y1},{x2},{y2})",
+            })
+            raw_tracks.setdefault((cls, track), {"bad": []})["bad"].append("invalid_roi")
+            continue
+
+        entry = raw_tracks.setdefault((cls, track), {"frames": {}, "bad": []})
+        frames = entry.setdefault("frames", {})
+        if frame in frames:
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": "duplicate_frame_in_csv",
+                "category": "identity_conflict",
+                "detail": name_str,
+            })
+            entry["bad"].append("duplicate_frame_in_csv")
+            continue
+        frames[frame] = (name_str, float(np.log((x2 - x1) * (y2 - y1))))
+
+    candidate_rows = []
+    for (cls, track), entry in sorted(raw_tracks.items()):
+        tid = f"{cls:05d}_{track:05d}"
+        if entry.get("bad"):
+            continue
+        frames = entry.get("frames", {})
+        if 0 not in frames or 15 not in frames:
+            missing_reason = "missing_frame0_csv" if 0 not in frames else "missing_frame15_csv"
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": missing_reason,
+                "category": "missing_pair",
+                "detail": f"present_frames={sorted(frames.keys())}",
+            })
+            continue
+        f0_rel, log_roi_0 = frames[0]
+        f15_rel, _ = frames[15]
+        p0 = root / f0_rel
+        p15 = root / f15_rel
+        if not p0.is_file() or not p15.is_file():
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": "missing_frame0_file" if not p0.is_file() else "missing_frame15_file",
+                "category": "missing_pair",
+                "detail": f"{f0_rel} | {f15_rel}",
+            })
+            continue
+        try:
+            sha0, w0, h0 = pixel_content_hash(p0)
+            sha15, _, _ = pixel_content_hash(p15)
+        except Exception as exc:
+            exclusions.append({
+                "track_id": tid,
+                "class_id": cls,
+                "reason": "unreadable_image",
+                "category": "missing_pair",
+                "detail": str(exc),
+            })
+            continue
+        candidate_rows.append({
+            "class_id": int(cls),
+            "track_id": tid,
+            "frame0": f0_rel,
+            "frame15": f15_rel,
+            "log_roi_area": float(log_roi_0),
+            "roi_source": ROI_SOURCE_GT,
+            "frame0_width": int(w0),
+            "frame0_height": int(h0),
+            "log_crop_area": float(np.log(float(w0) * float(h0))),
+            "frame0_pixel_sha": sha0,
+            "frame15_pixel_sha": sha15,
+        })
+
+    # Deduplicate image pixel content across tracks in deterministic track_id order.
+    seen_pixel_hashes: dict[str, str] = {}
+    kept_rows = []
+    for row in candidate_rows:
+        dup_of = seen_pixel_hashes.get(row["frame0_pixel_sha"]) or seen_pixel_hashes.get(row["frame15_pixel_sha"])
+        if dup_of is not None:
+            exclusions.append({
+                "track_id": row["track_id"],
+                "class_id": row["class_id"],
+                "reason": "duplicate_image_content",
+                "category": "duplicate_image_content",
+                "detail": f"duplicates={dup_of}",
+            })
+            continue
+        seen_pixel_hashes[row["frame0_pixel_sha"]] = row["track_id"]
+        seen_pixel_hashes[row["frame15_pixel_sha"]] = row["track_id"]
+        kept_rows.append(row)
+
+    valid_cols = [
+        "class_id", "track_id", "frame0", "frame15", "log_roi_area", "roi_source",
+        "frame0_width", "frame0_height", "log_crop_area", "frame0_pixel_sha", "frame15_pixel_sha",
+    ]
+    valid_df = pd.DataFrame(kept_rows, columns=valid_cols)
+    excl_cols = ["track_id", "class_id", "reason", "category", "detail"]
+    exclusions_df = pd.DataFrame(exclusions, columns=excl_cols)
+
+    valid_class_counts = valid_df.groupby("class_id")["track_id"].nunique().to_dict() if not valid_df.empty else {}
+    all_classes = sorted(set(raw_class_tracks) | set(valid_class_counts))
+    cls_rows = []
+    for cls in all_classes:
+        raw_n = len(raw_class_tracks.get(cls, set()))
+        val_n = int(valid_class_counts.get(cls, 0))
+        cls_rows.append({
+            "class_id": int(cls),
+            "raw_tracks": int(raw_n),
+            "valid_tracks": val_n,
+            "excluded_tracks": int(max(0, raw_n - val_n)),
+        })
+    class_counts_df = pd.DataFrame(cls_rows, columns=["class_id", "raw_tracks", "valid_tracks", "excluded_tracks"])
+
+    by_category = exclusions_df["category"].value_counts().to_dict() if not exclusions_df.empty else {}
+    by_reason = exclusions_df["reason"].value_counts().to_dict() if not exclusions_df.empty else {}
+    summary = {
+        "train_csv_rows": int(len(source)),
+        "train_csv_sha256": file_hash(csv_path),
+        "raw_unique_tracks": int(sum(len(v) for v in raw_class_tracks.values())),
+        "valid_tracks": int(len(valid_df)),
+        "excluded_events": int(len(exclusions_df)),
+        "excluded_by_category": {str(k): int(v) for k, v in sorted(by_category.items())},
+        "excluded_by_reason": {str(k): int(v) for k, v in sorted(by_reason.items())},
+        "roi_crop_corr_all_valid": roi_crop_correlation(valid_df, "all_valid"),
+    }
+    return valid_df.reset_index(drop=True), exclusions_df.reset_index(drop=True), class_counts_df, summary
+
+
+def identify_pilot_tracks(
+    root: Path,
+    cfg: dict,
+    pilot_manifest_path=None,
+    expected_pilot_sha: str | None = None,
+    expected_pilot_count: int = 261,
+) -> dict:
+    """Identify the historical pilot split=eval track IDs from manifest or verified reconstruction."""
+    root = Path(root)
+    if pilot_manifest_path:
+        p_path = Path(pilot_manifest_path)
+        if not p_path.is_file():
+            raise FileNotFoundError(f"Historical pilot manifest not found: {p_path}")
+        old_df = pd.read_csv(p_path, dtype={"track_id": str})
+        if "split" not in old_df.columns or "track_id" not in old_df.columns:
+            raise ValueError(f"Historical manifest {p_path} must contain 'track_id' and 'split' columns")
+        eval_df = old_df[old_df["split"].astype(str) == "eval"].copy()
+        if eval_df["track_id"].duplicated().any():
+            raise ValueError(f"Duplicate track_id in historical pilot manifest {p_path}")
+        pilot_ids = sorted(eval_df["track_id"].astype(str).tolist())
+        pilot_sha = digest(pilot_ids)
+        if expected_pilot_sha and pilot_sha != expected_pilot_sha:
+            raise ValueError(
+                f"Historical pilot manifest checksum mismatch: got {pilot_sha}, expected {expected_pilot_sha}"
+            )
+        return {
+            "verified": True,
+            "source": "historical_manifest",
+            "status": "verified_historical_manifest",
+            "manifest_path": str(p_path),
+            "pilot_ids": pilot_ids,
+            "n_pilot": int(len(pilot_ids)),
+            "pilot_ids_sha": pilot_sha,
+            "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
+            "warning": None,
+        }
+
+    if expected_pilot_sha:
+        legacy_cfg = {
+            "split_seed": int(cfg.get("split_seed", 17)),
+            "dev_fit_fraction": float(cfg.get("dev_fit_fraction", 0.15)),
+            "dev_cal_fraction": float(cfg.get("dev_cal_fraction", 0.15)),
+            "eval_fraction": float(cfg.get("eval_fraction", 0.20)),
+        }
+        reconstructed = manifest(root, legacy_cfg, previous=None)
+        pilot_ids = sorted(reconstructed[reconstructed["split"].eq("eval")]["track_id"].astype(str).tolist())
+        pilot_sha = digest(pilot_ids)
+        if pilot_sha != expected_pilot_sha:
+            raise ValueError(
+                "Reconstructed historical split=eval checksum does not match expected_pilot_sha: "
+                f"got {pilot_sha}, expected {expected_pilot_sha}"
+            )
+        return {
+            "verified": True,
+            "source": "reconstructed_and_verified",
+            "status": "verified_reconstructed",
+            "manifest_path": None,
+            "pilot_ids": pilot_ids,
+            "n_pilot": int(len(pilot_ids)),
+            "pilot_ids_sha": pilot_sha,
+            "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
+            "warning": None,
+        }
+
+    return {
+        "verified": False,
+        "source": "none",
+        "status": "unverified_missing_pilot_list",
+        "manifest_path": None,
+        "pilot_ids": [],
+        "n_pilot": 0,
+        "pilot_ids_sha": None,
+        "matches_expected_count": False,
+        "warning": (
+            "Missing historical pilot manifest or verified checksum; cannot silently re-select 261 tracks. "
+            "Full mode requires verified historical pilot exclusion list."
+        ),
+    }
+
+
+def _assign_inner_roles(n_items: int, rng: np.random.Generator, cfg: dict) -> list[str]:
+    """Assign inner roles on the non-test 2 folds (~70/15/15 for backbone/dev_fit/dev_cal)."""
+    if n_items <= 0:
+        return []
+    if n_items == 1:
+        return ["backbone_train"]
+    if n_items == 2:
+        return ["backbone_train", "backbone_val"]
+    if n_items == 3:
+        return ["backbone_train", "backbone_val", "dev_fit"]
+    if n_items == 4:
+        return ["backbone_train", "backbone_val", "dev_fit", "dev_cal"]
+
+    p_cfg = cfg.get("proposal", cfg)
+    fit_frac = float(p_cfg.get("inner_dev_fit_fraction", 0.15))
+    cal_frac = float(p_cfg.get("inner_dev_cal_fraction", 0.15))
+    val_frac = float(p_cfg.get("train_val_fraction", 0.15))
+
+    n_fit = max(1, round(n_items * fit_frac))
+    n_cal = max(1, round(n_items * cal_frac))
+    while n_items - n_fit - n_cal < 2:
+        if n_cal > 1:
+            n_cal -= 1
+        elif n_fit > 1:
+            n_fit -= 1
+        else:
+            break
+    n_bb = n_items - n_fit - n_cal
+    n_val = min(n_bb - 1, max(1, round(n_bb * val_frac)))
+    n_train = n_bb - n_val
+    roles = (
+        ["backbone_train"] * n_train
+        + ["backbone_val"] * n_val
+        + ["dev_fit"] * n_fit
+        + ["dev_cal"] * n_cal
+    )
+    perm_roles = np.asarray(roles, dtype=object)
+    # Caller already permutes track IDs; keep role slice deterministic per track permutation.
+    del rng
+    return perm_roles.tolist()
+
+
+def build_proposal_manifest(
+    valid_df: pd.DataFrame,
+    pilot_info: dict,
+    cfg: dict,
+    exclusions_df: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Exclude historical pilot tracks, assign anonymous tie keys, and lock 3-fold outer splits."""
+    p_cfg = cfg.get("proposal", cfg)
+    outer_folds = int(p_cfg.get("outer_folds", 3))
+    primary_seed = int(p_cfg.get("primary_seed", cfg.get("split_seed", 17)))
+    tie_seed = int(p_cfg.get("tie_break_seed", 202604))
+
+    excl_rows = [] if exclusions_df is None else exclusions_df.to_dict("records")
+    pilot_set = set(str(t) for t in pilot_info.get("pilot_ids", []))
+    pilot_rows = valid_df[valid_df["track_id"].astype(str).isin(pilot_set)].copy()
+    pilot_pixel_hashes = set(pilot_rows["frame0_pixel_sha"].tolist()) | set(pilot_rows["frame15_pixel_sha"].tolist())
+
+    keep_mask = []
+    for row in valid_df.itertuples(index=False):
+        tid = str(row.track_id)
+        if tid in pilot_set:
+            excl_rows.append({
+                "track_id": tid,
+                "class_id": int(row.class_id),
+                "reason": "pilot_excluded",
+                "category": "pilot_exclusion",
+                "detail": str(pilot_info.get("source", "pilot")),
+            })
+            keep_mask.append(False)
+        elif row.frame0_pixel_sha in pilot_pixel_hashes or row.frame15_pixel_sha in pilot_pixel_hashes:
+            excl_rows.append({
+                "track_id": tid,
+                "class_id": int(row.class_id),
+                "reason": "duplicate_of_pilot_image",
+                "category": "duplicate_image_content",
+                "detail": "pixel hash matches historical pilot track",
+            })
+            keep_mask.append(False)
+        else:
+            keep_mask.append(True)
+
+    pool = valid_df[np.asarray(keep_mask, dtype=bool)].sort_values("track_id").reset_index(drop=True)
+    if pool.empty:
+        raise ValueError("Proposal track pool is empty after excluding pilot tracks")
+
+    # Assign unique anonymous tie-break keys independent of class, CSV order, and scores.
+    tie_keys = [anonymous_tie_key(tid, tie_seed) for tid in pool["track_id"].astype(str)]
+    if len(set(tie_keys)) != len(tie_keys):
+        raise AssertionError("Collision in anonymous tie_break_key; increase hash length or change tie_break_seed")
+    pool["tie_break_key"] = tie_keys
+
+    # Stratified 3 outer folds balanced across classes and total fold sizes (diff <= 1).
+    rng_outer = np.random.default_rng(primary_seed)
+    outer_fold = np.empty(len(pool), dtype=np.int64)
+    offset = 0
+    for _, grp in pool.groupby("class_id", sort=True):
+        idxs = rng_outer.permutation(grp.index.to_numpy())
+        for i, row_idx in enumerate(idxs):
+            outer_fold[row_idx] = (offset + i) % outer_folds
+        offset = (offset + len(idxs)) % outer_folds
+    pool["outer_fold"] = outer_fold
+
+    # Inner roles per outer fold + explicit rare-class exception logging.
+    rare_rows = []
+    for f in range(outer_folds):
+        role_col = f"fold_{f}_role"
+        roles = np.full(len(pool), "test", dtype=object)
+        non_test = pool[pool["outer_fold"] != f]
+        rng_inner = np.random.default_rng(primary_seed * 100 + f)
+        for cls_id, grp in non_test.groupby("class_id", sort=True):
+            idxs = rng_inner.permutation(grp.index.to_numpy())
+            cls_roles = _assign_inner_roles(len(idxs), rng_inner, cfg)
+            for row_idx, r_name in zip(idxs, cls_roles):
+                roles[row_idx] = r_name
+            counts = {r: cls_roles.count(r) for r in INNER_ROLES}
+            missing_roles = [r for r, cnt in counts.items() if cnt == 0]
+            if missing_roles:
+                rare_rows.append({
+                    "fold": int(f),
+                    "class_id": int(cls_id),
+                    "non_test_tracks": int(len(idxs)),
+                    "backbone_train": counts["backbone_train"],
+                    "backbone_val": counts["backbone_val"],
+                    "dev_fit": counts["dev_fit"],
+                    "dev_cal": counts["dev_cal"],
+                    "missing_roles": ",".join(missing_roles),
+                })
+        pool[role_col] = roles
+
+    # Strict acceptance checks on leakage and disjointness.
+    if not set(pool["track_id"].astype(str)).isdisjoint(pilot_set):
+        raise AssertionError("Pilot track leaked into proposal pool")
+    test_counts = sum((pool[f"fold_{f}_role"] == "test").astype(int) for f in range(outer_folds))
+    if not np.all(test_counts == 1):
+        raise AssertionError("Each proposal track must belong to test in exactly one fold")
+    for f in range(outer_folds):
+        seen_hashes: dict[str, str] = {}
+        for role_name in ("test", *INNER_ROLES):
+            sub = pool[pool[f"fold_{f}_role"] == role_name]
+            for h_val in [*sub["frame0_pixel_sha"].tolist(), *sub["frame15_pixel_sha"].tolist()]:
+                prev_role = seen_hashes.get(h_val)
+                if prev_role is not None and prev_role != role_name:
+                    raise AssertionError(f"Duplicate image content crosses fold {f} roles: {prev_role} vs {role_name}")
+                seen_hashes[h_val] = role_name
+
+    updated_exclusions = pd.DataFrame(excl_rows, columns=["track_id", "class_id", "reason", "category", "detail"])
+    rare_df = pd.DataFrame(
+        rare_rows,
+        columns=["fold", "class_id", "non_test_tracks", *INNER_ROLES, "missing_roles"],
+    )
+    fold_sizes = {int(f): int((pool["outer_fold"] == f).sum()) for f in range(outer_folds)}
+    summary = {
+        "n_pool": int(len(pool)),
+        "n_pilot_excluded_present": int(len(pilot_rows)),
+        "fold_test_sizes": fold_sizes,
+        "rare_class_exceptions_count": int(len(rare_df)),
+        "roi_crop_corr_pool": roi_crop_correlation(pool, "proposal_pool"),
+        "roi_crop_corr_pilot": roi_crop_correlation(pilot_rows, "pilot_eval"),
+    }
+    return pool.reset_index(drop=True), updated_exclusions.reset_index(drop=True), rare_df, summary

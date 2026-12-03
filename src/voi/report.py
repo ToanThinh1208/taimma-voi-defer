@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
@@ -1069,5 +1070,715 @@ def write_paper_summary(folder, table1_df: pd.DataFrame, table2_df: pd.DataFrame
         "ID là phép so chính; OOD kiểm tra khi đổi sang motion blur.",
     ])
     out_file = folder / "paper_summary.md"
+    out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_file
+
+
+def paired_oof_bootstrap(
+    oof_df: pd.DataFrame,
+    contrasts: list[tuple[str, str, str, str]],
+    condition: str = "clean_clean",
+    budget: float = 0.10,
+    n_bootstrap: int = 10000,
+    bootstrap_seed: int = 17,
+    group_col: str = "fold",
+    practical_margin_pp: float = 1.0,
+    chunk_size: int = 500,
+) -> pd.DataFrame:
+    """Stratified-by-fold paired track bootstrap pooled by track count.
+
+    Each contrast is (router_a, router_b, label, family).
+    Primary CI keeps the original top-k decisions fixed; sensitivity CI re-ranks top-k in each bootstrap sample.
+    """
+    from .fixed_budget import budget_k, proposal_router_scores, rank_priorities, select_topk_mask
+
+    sub = oof_df[oof_df["condition"].astype(str) == str(condition)].copy()
+    if sub.empty:
+        raise ValueError(f"No rows for condition={condition!r} in paired_oof_bootstrap")
+    if int(n_bootstrap) <= 0:
+        raise ValueError("n_bootstrap must be positive")
+    if group_col not in sub.columns:
+        sub[group_col] = 0
+
+    needed_routers = sorted({r for r_a, r_b, _, _ in contrasts for r in (r_a, r_b)})
+    fold_ids = sorted(int(f) for f in sub[group_col].unique())
+
+    fold_cache = {}
+    total_n = 0
+    for f in fold_ids:
+        blk = sub[sub[group_col] == f].sort_values("track_id").reset_index(drop=True)
+        if blk["track_id"].duplicated().any():
+            raise ValueError(f"Duplicate track_id in {group_col}={f}, condition={condition}")
+        n_f = len(blk)
+        k_f = budget_k(n_f, float(budget))
+        ids = blk["track_id"].to_numpy()
+        tie_keys = blk["tie_break_key"].astype(str).to_numpy() if "tie_break_key" in blk.columns else None
+        y = blk["class_id"].to_numpy(dtype=np.int64)
+        p0 = blk["p0"].to_numpy(dtype=np.int64)
+        pf = blk["pf"].to_numpy(dtype=np.int64)
+        p0_ok = (p0 == y).astype(np.float64)
+        gain = (pf == y).astype(np.float64) - p0_ok
+        scores = proposal_router_scores(blk, router_keys=needed_routers)
+
+        masks = {}
+        correct_vecs = {}
+        prios = {}
+        for r_key in needed_routers:
+            m = select_topk_mask(scores[r_key], ids, k_f, tie_keys=tie_keys)
+            masks[r_key] = m
+            correct_vecs[r_key] = np.where(m, p0_ok + gain, p0_ok)
+            prios[r_key] = rank_priorities(scores[r_key], ids, tie_keys=tie_keys)
+
+        fold_cache[f] = {
+            "n": n_f,
+            "k": k_f,
+            "p0_ok": p0_ok,
+            "gain": gain,
+            "masks": masks,
+            "correct_vecs": correct_vecs,
+            "prios": prios,
+        }
+        total_n += n_f
+
+    boot_fixed = {c: np.empty(int(n_bootstrap), dtype=np.float64) for c in contrasts}
+    boot_rerank = {c: np.empty(int(n_bootstrap), dtype=np.float64) for c in contrasts}
+
+    rng = np.random.default_rng(int(bootstrap_seed))
+    done = 0
+    step = max(1, int(chunk_size))
+    while done < int(n_bootstrap):
+        c_len = min(step, int(n_bootstrap) - done)
+        sum_fixed = {c: np.zeros(c_len, dtype=np.float64) for c in contrasts}
+        sum_rerank = {c: np.zeros(c_len, dtype=np.float64) for c in contrasts}
+
+        for f in fold_ids:
+            fc = fold_cache[f]
+            n_f = fc["n"]
+            k_f = fc["k"]
+            idx = rng.integers(0, n_f, size=(c_len, n_f))
+            gain_b = fc["gain"][idx]
+            rerank_sel_gain = {}
+            for r_key in needed_routers:
+                if k_f == 0:
+                    rerank_sel_gain[r_key] = np.zeros(c_len, dtype=np.float64)
+                elif k_f == n_f:
+                    rerank_sel_gain[r_key] = gain_b.sum(axis=1)
+                else:
+                    prio_b = fc["prios"][r_key][idx]
+                    top_pos = np.argpartition(prio_b, k_f - 1, axis=1)[:, :k_f]
+                    rerank_sel_gain[r_key] = np.take_along_axis(gain_b, top_pos, axis=1).sum(axis=1)
+
+            for c in contrasts:
+                r_a, r_b, _, _ = c
+                diff_f = fc["correct_vecs"][r_a][idx] - fc["correct_vecs"][r_b][idx]
+                sum_fixed[c] += diff_f.sum(axis=1)
+                sum_rerank[c] += rerank_sel_gain[r_a] - rerank_sel_gain[r_b]
+
+        for c in contrasts:
+            boot_fixed[c][done:done + c_len] = 100.0 * sum_fixed[c] / float(total_n)
+            boot_rerank[c][done:done + c_len] = 100.0 * sum_rerank[c] / float(total_n)
+        done += c_len
+
+    rows = []
+    for c in contrasts:
+        r_a, r_b, label, family = c
+        tot_a = sum(int(fold_cache[f]["correct_vecs"][r_a].sum()) for f in fold_ids)
+        tot_b = sum(int(fold_cache[f]["correct_vecs"][r_b].sum()) for f in fold_ids)
+        diff_pp = 100.0 * float(tot_a - tot_b) / float(total_n)
+
+        n_only_a_ok = 0
+        n_only_b_ok = 0
+        fold_diffs = {}
+        for f in fold_ids:
+            ca = fold_cache[f]["correct_vecs"][r_a] > 0.5
+            cb = fold_cache[f]["correct_vecs"][r_b] > 0.5
+            n_only_a_ok += int(np.sum(ca & (~cb)))
+            n_only_b_ok += int(np.sum((~ca) & cb))
+            fold_diffs[f"fold_{f}_diff_pp"] = 100.0 * float(ca.mean() - cb.mean())
+
+        b_fix = boot_fixed[c]
+        b_rr = boot_rerank[c]
+        lo, hi = np.quantile(b_fix, [0.025, 0.975])
+        rr_lo, rr_hi = np.quantile(b_rr, [0.025, 0.975])
+        p_val = _two_sided_boot_p(b_fix)
+        rr_p_val = _two_sided_boot_p(b_rr)
+
+        row = {
+            "condition": str(condition),
+            "budget": float(budget),
+            "comparison": f"{r_a}_vs_{r_b}",
+            "label": str(label),
+            "family": str(family),
+            "router_a": str(r_a),
+            "router_b": str(r_b),
+            "n_tracks": int(total_n),
+            "n_folds": int(len(fold_ids)),
+            "n_only_a_correct": int(n_only_a_ok),
+            "n_only_b_correct": int(n_only_b_ok),
+            "diff_pp": float(diff_pp),
+            "ci_low_pp": float(lo),
+            "ci_high_pp": float(hi),
+            "p_value": float(p_val),
+            "p_holm": np.nan,
+            "rerank_ci_low_pp": float(rr_lo),
+            "rerank_ci_high_pp": float(rr_hi),
+            "rerank_p_value": float(rr_p_val),
+            "h1_supported": bool(lo > 0.0),
+            "meets_practical_1pp": bool(lo >= float(practical_margin_pp)),
+            "n_bootstrap": int(n_bootstrap),
+            **fold_diffs,
+        }
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    for fam, grp in df.groupby("family", sort=False):
+        if fam == "primary" or len(grp) <= 1:
+            continue
+        adj = holm_bonferroni(grp["p_value"].to_numpy(dtype=float))
+        df.loc[grp.index, "p_holm"] = adj
+    return df
+
+
+def paired_rq2_oracle_bootstrap(
+    oof_df: pd.DataFrame,
+    condition_pairs=(("clean_clean", "clean_blur"), ("blur_clean", "blur_blur")),
+    routers=("confidence", "margin", "g0", "g1_roi"),
+    budget: float = 0.10,
+    n_bootstrap: int = 10000,
+    bootstrap_seed: int = 17,
+    group_col: str = "fold",
+    chunk_size: int = 500,
+) -> pd.DataFrame:
+    """Paired stratified-by-fold bootstrap for RQ2 Dual-Oracle bounds, re-selecting Oracles in every draw."""
+    from .fixed_budget import budget_k, proposal_router_scores, rank_priorities, select_topk_mask
+
+    work = oof_df.copy()
+    if group_col not in work.columns:
+        work[group_col] = 0
+    fold_ids = sorted(int(f) for f in work[group_col].unique())
+    if int(n_bootstrap) <= 0:
+        raise ValueError("n_bootstrap must be positive")
+
+    out_rows = []
+    for cond_a, cond_b in condition_pairs:
+        pair_label = f"{cond_a} <-> {cond_b}"
+        fold_data = {}
+        total_n = 0
+        for f in fold_ids:
+            blk_a = work[(work[group_col] == f) & (work["condition"] == cond_a)].sort_values("track_id").reset_index(drop=True)
+            blk_b = work[(work[group_col] == f) & (work["condition"] == cond_b)].sort_values("track_id").reset_index(drop=True)
+            if blk_a.empty or blk_b.empty:
+                raise ValueError(f"Missing rows in {group_col}={f} for RQ2 pair {pair_label}")
+            if not np.array_equal(blk_a["track_id"].to_numpy(), blk_b["track_id"].to_numpy()):
+                raise ValueError(f"Mismatched track_id in {group_col}={f} for RQ2 pair {pair_label}")
+            n_f = len(blk_a)
+            k_f = budget_k(n_f, float(budget))
+            ids = blk_a["track_id"].to_numpy()
+            tie_keys = blk_a["tie_break_key"].astype(str).to_numpy() if "tie_break_key" in blk_a.columns else None
+            y = blk_a["class_id"].to_numpy(dtype=np.int64)
+            p0_ok = (blk_a["p0"].to_numpy(dtype=np.int64) == y).astype(np.float64)
+            g_a = (blk_a["pf"].to_numpy(dtype=np.int64) == y).astype(np.float64) - p0_ok
+            g_b = (blk_b["pf"].to_numpy(dtype=np.int64) == y).astype(np.float64) - p0_ok
+            g_avg = 0.5 * (g_a + g_b)
+
+            scores_a = proposal_router_scores(blk_a, router_keys=routers)
+            r_correct_avg = {}
+            for r_key in routers:
+                m_r = select_topk_mask(scores_a[r_key], ids, k_f, tie_keys=tie_keys)
+                c_a = np.where(m_r, p0_ok + g_a, p0_ok)
+                c_b = np.where(m_r, p0_ok + g_b, p0_ok)
+                r_correct_avg[r_key] = 0.5 * (c_a + c_b)
+
+            # Tie-aware priorities for Oracle re-selection inside bootstrap draws.
+            prio_sep_a = rank_priorities(g_a, ids, tie_keys=tie_keys)
+            prio_sep_b = rank_priorities(g_b, ids, tie_keys=tie_keys)
+            prio_shr = rank_priorities(g_avg, ids, tie_keys=tie_keys)
+            m_sep_a = select_topk_mask(g_a, ids, k_f, tie_keys=tie_keys)
+            m_sep_b = select_topk_mask(g_b, ids, k_f, tie_keys=tie_keys)
+            m_shr = select_topk_mask(g_avg, ids, k_f, tie_keys=tie_keys)
+
+            fold_data[f] = {
+                "n": n_f,
+                "k": k_f,
+                "p0_ok": p0_ok,
+                "g_a": g_a,
+                "g_b": g_b,
+                "g_avg": g_avg,
+                "prio_sep_a": prio_sep_a,
+                "prio_sep_b": prio_sep_b,
+                "prio_shr": prio_shr,
+                "orig_sep_sum": 0.5 * (np.where(m_sep_a, p0_ok + g_a, p0_ok).sum() + np.where(m_sep_b, p0_ok + g_b, p0_ok).sum()),
+                "orig_shr_sum": 0.5 * (np.where(m_shr, p0_ok + g_a, p0_ok).sum() + np.where(m_shr, p0_ok + g_b, p0_ok).sum()),
+                "r_correct_avg": r_correct_avg,
+            }
+            total_n += n_f
+
+        boot_sep = np.empty(int(n_bootstrap), dtype=np.float64)
+        boot_shr = np.empty(int(n_bootstrap), dtype=np.float64)
+        boot_r = {r: np.empty(int(n_bootstrap), dtype=np.float64) for r in routers}
+
+        rng = np.random.default_rng(int(bootstrap_seed))
+        done = 0
+        step = max(1, int(chunk_size))
+        while done < int(n_bootstrap):
+            c_len = min(step, int(n_bootstrap) - done)
+            sum_sep = np.zeros(c_len, dtype=np.float64)
+            sum_shr = np.zeros(c_len, dtype=np.float64)
+            sum_r = {r: np.zeros(c_len, dtype=np.float64) for r in routers}
+
+            for f in fold_ids:
+                fd = fold_data[f]
+                n_f = fd["n"]
+                k_f = fd["k"]
+                idx = rng.integers(0, n_f, size=(c_len, n_f))
+                p0_sum = fd["p0_ok"][idx].sum(axis=1)
+                ga_b = fd["g_a"][idx]
+                gb_b = fd["g_b"][idx]
+                gavg_b = fd["g_avg"][idx]
+
+                if k_f == 0:
+                    sum_sep += p0_sum
+                    sum_shr += p0_sum
+                elif k_f == n_f:
+                    sum_sep += p0_sum + gavg_b.sum(axis=1)
+                    sum_shr += p0_sum + gavg_b.sum(axis=1)
+                else:
+                    pos_a = np.argpartition(fd["prio_sep_a"][idx], k_f - 1, axis=1)[:, :k_f]
+                    pos_b = np.argpartition(fd["prio_sep_b"][idx], k_f - 1, axis=1)[:, :k_f]
+                    pos_s = np.argpartition(fd["prio_shr"][idx], k_f - 1, axis=1)[:, :k_f]
+                    gain_sep = 0.5 * (
+                        np.take_along_axis(ga_b, pos_a, axis=1).sum(axis=1)
+                        + np.take_along_axis(gb_b, pos_b, axis=1).sum(axis=1)
+                    )
+                    gain_shr = np.take_along_axis(gavg_b, pos_s, axis=1).sum(axis=1)
+                    sum_sep += p0_sum + gain_sep
+                    sum_shr += p0_sum + gain_shr
+
+                for r_key in routers:
+                    sum_r[r_key] += fd["r_correct_avg"][r_key][idx].sum(axis=1)
+
+            boot_sep[done:done + c_len] = 100.0 * sum_sep / float(total_n)
+            boot_shr[done:done + c_len] = 100.0 * sum_shr / float(total_n)
+            for r_key in routers:
+                boot_r[r_key][done:done + c_len] = 100.0 * sum_r[r_key] / float(total_n)
+            done += c_len
+
+        orig_sep_pct = 100.0 * sum(fold_data[f]["orig_sep_sum"] for f in fold_ids) / float(total_n)
+        orig_shr_pct = 100.0 * sum(fold_data[f]["orig_shr_sum"] for f in fold_ids) / float(total_n)
+        gap_shr_sep = orig_sep_pct - orig_shr_pct
+        b_gap_shr_sep = boot_sep - boot_shr
+        ss_lo, ss_hi = np.quantile(b_gap_shr_sep, [0.025, 0.975])
+        sep_lo, sep_hi = np.quantile(boot_sep, [0.025, 0.975])
+        shr_lo, shr_hi = np.quantile(boot_shr, [0.025, 0.975])
+
+        for r_key in routers:
+            orig_r_pct = 100.0 * sum(float(fold_data[f]["r_correct_avg"][r_key].sum()) for f in fold_ids) / float(total_n)
+            gap_r_shr = orig_shr_pct - orig_r_pct
+            b_gap_r_shr = boot_shr - boot_r[r_key]
+            rs_lo, rs_hi = np.quantile(b_gap_r_shr, [0.025, 0.975])
+            r_lo, r_hi = np.quantile(boot_r[r_key], [0.025, 0.975])
+            out_rows.append({
+                "pair": pair_label,
+                "cond_a": cond_a,
+                "cond_b": cond_b,
+                "router": r_key,
+                "n_tracks": int(total_n),
+                "acc_router_pct": float(orig_r_pct),
+                "acc_router_ci_low": float(r_lo),
+                "acc_router_ci_high": float(r_hi),
+                "acc_oracle_shared_pct": float(orig_shr_pct),
+                "acc_oracle_shared_ci_low": float(shr_lo),
+                "acc_oracle_shared_ci_high": float(shr_hi),
+                "acc_oracle_separate_pct": float(orig_sep_pct),
+                "acc_oracle_separate_ci_low": float(sep_lo),
+                "acc_oracle_separate_ci_high": float(sep_hi),
+                "gap_router_to_shared_pp": float(gap_r_shr),
+                "gap_router_to_shared_ci_low": float(rs_lo),
+                "gap_router_to_shared_ci_high": float(rs_hi),
+                "gap_shared_to_separate_pp": float(gap_shr_sep),
+                "gap_shared_to_separate_ci_low": float(ss_lo),
+                "gap_shared_to_separate_ci_high": float(ss_hi),
+                "n_bootstrap": int(n_bootstrap),
+            })
+
+    return pd.DataFrame(out_rows)
+
+
+def summarize_rq3_online(online_df: pd.DataFrame, group_col: str = "fold") -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Summarize RQ3 online replay: timely accuracy at Milestone 0 & 15, quota, CNN passes, and ms."""
+    from .routers import PROPOSAL_DISPLAY_LABELS
+
+    if online_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    work = online_df.copy()
+    if group_col not in work.columns:
+        work[group_col] = 0
+
+    def _agg_block(blk: pd.DataFrame, pol: str, cond: str, fold_val=None) -> dict:
+        router_name = str(blk["router"].iloc[0]) if "router" in blk.columns else str(pol).split("__")[0]
+        correct = blk["correct"].astype(bool).to_numpy()
+        defer = blk["defer"].astype(bool).to_numpy()
+        if router_name in ("frame15", "always_both"):
+            early_exit = np.zeros(len(blk), dtype=bool)
+        elif router_name == "frame0":
+            early_exit = np.ones(len(blk), dtype=bool)
+        else:
+            early_exit = ~defer
+
+        if "n_cnn_passes" in blk.columns:
+            cnn_passes = float(blk["n_cnn_passes"].astype(float).mean())
+        elif router_name in ("frame0", "frame15"):
+            cnn_passes = 1.0
+        elif router_name == "always_both":
+            cnn_passes = 2.0
+        else:
+            cnn_passes = float(np.mean(1.0 + defer.astype(float)))
+
+        timely_m0 = 100.0 * float(np.mean(early_exit & correct))
+        timely_m15 = 100.0 * float(np.mean(correct))
+        lat = blk["latency_ms"].astype(float)
+        rec = {
+            "condition": str(cond),
+            "policy": str(pol),
+            "router": router_name,
+            "label": PROPOSAL_DISPLAY_LABELS.get(router_name, str(pol)),
+            "n_tracks": int(len(blk)),
+            "timely_acc_m0_pct": timely_m0,
+            "timely_acc_m15_pct": timely_m15,
+            "pct_exit_f0": 100.0 * float(np.mean(early_exit)),
+            "actual_defer_rate_pct": 100.0 * float(np.mean(defer)),
+            "cnn_passes_per_track": cnn_passes,
+            "mean_ms": float(lat.mean()),
+            "p50_ms": float(lat.median()),
+            "p95_ms": float(lat.quantile(0.95)),
+            "latency_scope": "processing_only_excl_interframe_wait",
+        }
+        if fold_val is not None:
+            rec[group_col] = int(fold_val)
+        return rec
+
+    pooled_rows = []
+    for (cond, pol), blk in work.groupby(["condition", "policy"], sort=True):
+        pooled_rows.append(_agg_block(blk, pol, cond))
+
+    by_fold_rows = []
+    for (fold_val, cond, pol), blk in work.groupby([group_col, "condition", "policy"], sort=True):
+        by_fold_rows.append(_agg_block(blk, pol, cond, fold_val=fold_val))
+
+    return pd.DataFrame(pooled_rows), pd.DataFrame(by_fold_rows)
+
+
+def build_proposal_table1_data_split(
+    inventory_summary: dict,
+    manifest_df: pd.DataFrame,
+    rare_exceptions_df: pd.DataFrame,
+    pilot_info: dict,
+) -> pd.DataFrame:
+    """Build Table 1 summarizing dataset inventory, pilot exclusion, 3-fold sizes, and ROI/crop correlation."""
+    rows = [
+        {"Mục": "Tổng số dòng Train.csv", "Giá trị": str(inventory_summary.get("train_csv_rows", 0)), "Ghi chú": "Đọc toàn bộ CSV"},
+        {"Mục": "Số track duy nhất trước lọc", "Giá trị": str(inventory_summary.get("raw_unique_tracks", 0)), "Ghi chú": "Theo cặp (class_id, track_id)"},
+        {"Mục": "Số track hợp lệ sau kiểm kê", "Giá trị": str(inventory_summary.get("valid_tracks", 0)), "Ghi chú": "Đủ F0/F15, ROI hợp lệ, không trùng ảnh"},
+    ]
+    for cat, cnt in sorted((inventory_summary.get("excluded_by_category") or {}).items()):
+        rows.append({"Mục": f"Loại do {cat}", "Giá trị": str(cnt), "Ghi chú": "Kiểm kê trước chia fold"})
+
+    rows.append({
+        "Mục": "Loại tập pilot lịch sử",
+        "Giá trị": str(pilot_info.get("n_pilot", 0)),
+        "Ghi chú": f"status={pilot_info.get('status')}",
+    })
+    rows.append({
+        "Mục": "Tổng N pool ngoài mẫu mới",
+        "Giá trị": str(len(manifest_df)),
+        "Ghi chú": f"Số lớp={manifest_df['class_id'].nunique()}",
+    })
+    for f in sorted(manifest_df["outer_fold"].unique()):
+        sub_f = manifest_df[manifest_df["outer_fold"] == f]
+        k_f = int(round(0.10 * len(sub_f)))
+        n_bb_tr = int((manifest_df[f"fold_{f}_role"] == "backbone_train").sum())
+        n_bb_val = int((manifest_df[f"fold_{f}_role"] == "backbone_val").sum())
+        n_fit = int((manifest_df[f"fold_{f}_role"] == "dev_fit").sum())
+        n_cal = int((manifest_df[f"fold_{f}_role"] == "dev_cal").sum())
+        rows.append({
+            "Mục": f"Fold {f} (test / bb_tr / bb_val / fit / cal)",
+            "Giá trị": f"{len(sub_f)} / {n_bb_tr} / {n_bb_val} / {n_fit} / {n_cal}",
+            "Ghi chú": f"quota 10% test k={k_f}",
+        })
+    corr_pool = inventory_summary.get("roi_crop_corr_pool") or {}
+    if corr_pool.get("pearson_r") is not None:
+        rows.append({
+            "Mục": "Tương quan log(ROI) vs log(crop) trên pool",
+            "Giá trị": f"Pearson={corr_pool['pearson_r']:.4f}, Spearman={corr_pool['spearman_r']:.4f}",
+            "Ghi chú": f"N={corr_pool.get('n', len(manifest_df))}",
+        })
+    rows.append({
+        "Mục": "Ngoại lệ lớp hiếm (vai trò = 0)",
+        "Giá trị": str(len(rare_exceptions_df)),
+        "Ghi chú": "Công khai trước đánh giá",
+    })
+    return pd.DataFrame(rows)
+
+
+def build_proposal_table2_clean_accuracy(
+    fixed_clean_df: pd.DataFrame,
+    boot_df: pd.DataFrame,
+    oof_clean_df: pd.DataFrame,
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Build Table 2 on clean_clean@10% pooled by track count, auditing net gain against oof_clean_df."""
+    from .fixed_budget import budget_k, proposal_router_scores, select_topk_mask
+    from .routers import PROPOSAL_ALL_ROUTERS, PROPOSAL_DISPLAY_LABELS
+
+    if fixed_clean_df.empty or oof_clean_df.empty:
+        return pd.DataFrame()
+    total_n = int(len(oof_clean_df))
+    y_all = oof_clean_df["class_id"].to_numpy(dtype=np.int64)
+    p0_all = oof_clean_df["p0"].to_numpy(dtype=np.int64)
+    pf_all = oof_clean_df["pf"].to_numpy(dtype=np.int64)
+    g_all = (pf_all == y_all).astype(np.int64) - (p0_all == y_all).astype(np.int64)
+    f0_acc_pool = float((p0_all == y_all).mean())
+
+    boot_lookup = {}
+    if boot_df is not None and not boot_df.empty:
+        for r in boot_df.itertuples(index=False):
+            boot_lookup[(str(r.router_a), str(r.router_b))] = r
+
+    order_keys = ["random_expected", *[k for k in PROPOSAL_ALL_ROUTERS if k in set(fixed_clean_df["router"])], "oracle"]
+    rows = []
+    for r_key in order_keys:
+        sub = fixed_clean_df[fixed_clean_df["router"] == r_key]
+        if sub.empty:
+            continue
+        defers = float(sub["defers"].sum())
+        fixed = float(sub["fixed_errors"].sum())
+        intro = float(sub["introduced_errors"].sum())
+        net_gain = float(sub["net_correct_gain"].sum())
+        pooled_acc = f0_acc_pool + net_gain / float(total_n)
+
+        # Strict audit against per-track g in oof_clean_df for every deterministic router and oracle.
+        if r_key != "random_expected":
+            recomputed_net = 0
+            for _, blk in oof_clean_df.groupby(group_col, sort=True):
+                k_f = budget_k(len(blk), float(sub["budget"].iloc[0]))
+                ids = blk["track_id"].to_numpy()
+                tk = blk["tie_break_key"].astype(str).to_numpy() if "tie_break_key" in blk.columns else None
+                y_b = blk["class_id"].to_numpy(dtype=np.int64)
+                g_b = (blk["pf"].to_numpy(dtype=np.int64) == y_b).astype(np.int64) - (blk["p0"].to_numpy(dtype=np.int64) == y_b).astype(np.int64)
+                sc = g_b.astype(np.float64) if r_key == "oracle" else proposal_router_scores(blk, (r_key,))[r_key]
+                mask = select_topk_mask(sc, ids, k_f, tie_keys=tk)
+                recomputed_net += int(g_b[mask].sum())
+            if abs(recomputed_net - net_gain) > 1e-6:
+                raise AssertionError(f"Table 2 audit mismatch for {r_key}: table={net_gain} vs log={recomputed_net}")
+
+        b_margin = boot_lookup.get((r_key, "margin"))
+        b_g0 = boot_lookup.get((r_key, "g0"))
+        rows.append({
+            "router": r_key,
+            "Router": PROPOSAL_DISPLAY_LABELS.get(r_key, r_key),
+            "N": total_n,
+            "Quota lượt": int(round(defers)),
+            "Accuracy (%)": round(100.0 * pooled_acc, 3),
+            "Sửa sai": round(fixed, 2),
+            "Làm sai": round(intro, 2),
+            "Tăng ròng (g)": round(net_gain, 2),
+            "Δ vs Margin (pp)": "" if b_margin is None else f"{b_margin.diff_pp:+.2f} [{b_margin.ci_low_pp:+.2f}, {b_margin.ci_high_pp:+.2f}]",
+            "Δ vs g0 (pp)": "" if b_g0 is None else f"{b_g0.diff_pp:+.2f} [{b_g0.ci_low_pp:+.2f}, {b_g0.ci_high_pp:+.2f}]",
+            "accuracy_raw": pooled_acc,
+            "f0_accuracy_raw": f0_acc_pool,
+            "total_g_sum": int(g_all.sum()),
+        })
+    return pd.DataFrame(rows)
+
+
+def plot_proposal_figure1_dual_oracle(rq2_df: pd.DataFrame, rq2_boot_df: pd.DataFrame, out_path):
+    """Plot Figure 1: Dual Oracle bounds (Oracle riêng vs Oracle chung vs routers) on F0-matched pairs."""
+    if rq2_df.empty:
+        raise ValueError("rq2_df is empty; cannot plot Figure 1")
+    pairs = list(dict.fromkeys(rq2_df["pair"].tolist()))
+    fig, axes = plt.subplots(1, len(pairs), figsize=(6.2 * len(pairs), 4.4), layout="constrained", squeeze=False)
+    routers_order = ["confidence", "margin", "g0", "g1_roi"]
+    from .routers import PROPOSAL_DISPLAY_LABELS
+
+    boot_map = {}
+    if rq2_boot_df is not None and not rq2_boot_df.empty:
+        for row in rq2_boot_df.itertuples(index=False):
+            boot_map[(str(row.pair), str(row.router))] = row
+
+    for idx, pair_label in enumerate(pairs):
+        ax = axes[0][idx]
+        sub = rq2_df[rq2_df["pair"] == pair_label].set_index("router")
+        labels, vals, lo_errs, hi_errs, colors = [], [], [], [], []
+        for r_key in routers_order:
+            if r_key not in sub.index:
+                continue
+            v = float(sub.loc[r_key, "acc_router_pct"])
+            b = boot_map.get((pair_label, r_key))
+            labels.append(PROPOSAL_DISPLAY_LABELS.get(r_key, r_key))
+            vals.append(v)
+            lo_errs.append(max(0.0, v - float(b.acc_router_ci_low)) if b is not None else 0.0)
+            hi_errs.append(max(0.0, float(b.acc_router_ci_high) - v) if b is not None else 0.0)
+            colors.append("#2b6cb0" if r_key == "g1_roi" else "#718096")
+
+        first_row = sub.iloc[0]
+        v_shr = float(first_row["acc_oracle_shared_pct"])
+        v_sep = float(first_row["acc_oracle_separate_pct"])
+        b0 = boot_map.get((pair_label, next(iter(sub.index))))
+        labels.extend(["Oracle chung", "Oracle riêng"])
+        vals.extend([v_shr, v_sep])
+        lo_errs.extend([
+            max(0.0, v_shr - float(b0.acc_oracle_shared_ci_low)) if b0 is not None else 0.0,
+            max(0.0, v_sep - float(b0.acc_oracle_separate_ci_low)) if b0 is not None else 0.0,
+        ])
+        hi_errs.extend([
+            max(0.0, float(b0.acc_oracle_shared_ci_high) - v_shr) if b0 is not None else 0.0,
+            max(0.0, float(b0.acc_oracle_separate_ci_high) - v_sep) if b0 is not None else 0.0,
+        ])
+        colors.extend(["#dd6b20", "#c53030"])
+
+        x = np.arange(len(labels))
+        ax.bar(x, vals, color=colors, alpha=0.88, yerr=[lo_errs, hi_errs], capsize=4)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=20, ha="right", fontsize=8.5)
+        ax.set_ylabel("Accuracy trung bình 2 trạng thái (%)")
+        ax.set_title(pair_label)
+        ax.grid(axis="y", alpha=0.25)
+
+    fig.suptitle("Hình 1. Hai cận Oracle ghép cặp và khoảng cách tới router khung 0", fontsize=11)
+    out_path = os.fspath(out_path)
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
+def plot_proposal_figure2_timely_accuracy(rq3_summary_df: pd.DataFrame, out_path):
+    """Plot Figure 2: Timely accuracy at Milestone 0 vs Milestone 15 and processing cost."""
+    if rq3_summary_df.empty:
+        raise ValueError("rq3_summary_df is empty; cannot plot Figure 2")
+    clean_df = rq3_summary_df[rq3_summary_df["condition"] == "clean_clean"]
+    if clean_df.empty:
+        clean_df = rq3_summary_df
+
+    fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(11.5, 4.4), layout="constrained")
+    x = np.arange(len(clean_df))
+    w = 0.36
+    ax0.bar(x - w / 2, clean_df["timely_acc_m0_pct"], width=w, label="Mốc 0 (thoát sớm & đúng)", color="#3182ce")
+    ax0.bar(x + w / 2, clean_df["timely_acc_m15_pct"], width=w, label="Mốc 15 (đúng cuối)", color="#2f855a")
+    ax0.set_xticks(x)
+    ax0.set_xticklabels(clean_df["label"], rotation=22, ha="right", fontsize=8.5)
+    ax0.set_ylabel("Tỷ lệ đúng kịp (%)")
+    ax0.set_title("Độ chính xác đúng kịp ở Mốc 0 và Mốc 15")
+    ax0.legend(fontsize=8)
+    ax0.grid(axis="y", alpha=0.25)
+
+    for row in clean_df.itertuples(index=False):
+        ax1.scatter(float(row.mean_ms), float(row.timely_acc_m15_pct), s=65, zorder=3)
+        ax1.annotate(
+            f"{row.label}\n({row.cnn_passes_per_track:.2f} CNN)",
+            (float(row.mean_ms), float(row.timely_acc_m15_pct)),
+            textcoords="offset points",
+            xytext=(5, 4),
+            fontsize=7.5,
+        )
+    ax1.set_xlabel("Thời gian xử lý TB, batch 1 (ms/biển, không gồm chờ giữa khung)")
+    ax1.set_ylabel("Accuracy cuối tại Mốc 15 (%)")
+    ax1.set_title("Chi phí xử lý online vs Độ chính xác")
+    ax1.grid(alpha=0.25)
+
+    fig.suptitle("Hình 2. Tỷ lệ đúng kịp và chi phí xử lý online (ảnh sạch)", fontsize=11)
+    out_path = os.fspath(out_path)
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
+def write_proposal_summary(
+    out_dir: Path,
+    table1_df: pd.DataFrame,
+    table2_df: pd.DataFrame,
+    rq2_df: pd.DataFrame,
+    rq3_df: pd.DataFrame,
+    boot_df: pd.DataFrame,
+    meta: dict,
+) -> Path:
+    """Write concise Vietnamese proposal_summary.md covering Tables 1-2, H1 bootstrap, RQ2, and RQ3."""
+    out_dir = Path(out_dir)
+    lines = [
+        "# Báo cáo kết quả thực nghiệm TAIMMA GTSRB (Proposal ngoài mẫu 3 fold)",
+        "",
+        f"- Chế độ: `{meta.get('run_mode')}` | Mốc đề xuất: `{meta.get('historical_commit_sha', '')}` | Code hiện tại: `{meta.get('current_git_sha', '')}`",
+        f"- Seed chính: `{meta.get('primary_seed')}` | Fusion: `{meta.get('primary_fusion', 'mean')}` | Quota: `10%` | Bootstrap: `{meta.get('bootstrap_samples', 0):,}`",
+        "",
+        "## Bảng 1. Kiểm kê dữ liệu, tách pilot và chia 3 fold ngoài",
+        "",
+        "| Mục | Giá trị | Ghi chú |",
+        "|---|---|---|",
+    ]
+    for r in table1_df.itertuples(index=False):
+        lines.append(f"| {r[0]} | {r[1]} | {r[2]} |")
+
+    lines.extend([
+        "",
+        "## Bảng 2. Độ chính xác trên ảnh sạch ở cùng quota 10% (gộp theo số biển qua 3 fold)",
+        "",
+        "| Router | N | Lượt | Accuracy (%) | Sửa sai | Làm sai | Tăng ròng (g) | Δ vs Margin (pp) | Δ vs g0 (pp) |",
+        "|---|---:|---:|---:|---:|---:|---:|---|---|",
+    ])
+    for r in table2_df.itertuples(index=False):
+        lines.append(
+            f"| {r[1]} | {r[2]} | {r[3]} | {r[4]:.3f} | {r[5]:.2f} | {r[6]:.2f} | {r[7]:.2f} | {r[8] or '-'} | {r[9] or '-'} |"
+        )
+
+    if boot_df is not None and not boot_df.empty:
+        lines.extend([
+            "",
+            "## Kiểm định giả thuyết H1 và các tương phản phụ (Bootstrap ghép cặp theo biển)",
+            "",
+            "| Phép so | Nhóm | Chênh (pp) | CI 95% cố định (pp) | CI 95% xếp lại top-k | p_value | p_holm | H1 (>0) | Mốc +1pp |",
+            "|---|---|---:|---|---|---:|---:|:---:|:---:|",
+        ])
+        for r in boot_df.itertuples(index=False):
+            ph = f"{r.p_holm:.4f}" if np.isfinite(r.p_holm) else "-"
+            lines.append(
+                f"| {r.label} | {r.family} | {r.diff_pp:+.3f} | [{r.ci_low_pp:+.3f}, {r.ci_high_pp:+.3f}] | "
+                f"[{r.rerank_ci_low_pp:+.3f}, {r.rerank_ci_high_pp:+.3f}] | {r.p_value:.4f} | {ph} | "
+                f"{'Có' if r.h1_supported else 'Không'} | {'Có' if r.meets_practical_1pp else 'Không'} |"
+            )
+
+    if rq2_df is not None and not rq2_df.empty:
+        lines.extend([
+            "",
+            "## RQ2. Hai cận Oracle trên cặp điều kiện cùng Frame-0",
+            "",
+            "| Cặp điều kiện | Router | Router (%) | Oracle chung (%) | Oracle riêng (%) | Khoảng cách→chung (pp) | Chung→riêng (pp) |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ])
+        for r in rq2_df.itertuples(index=False):
+            lines.append(
+                f"| {r.pair} | {r.router} | {r.acc_router_pct:.2f} | {r.acc_oracle_shared_pct:.2f} | "
+                f"{r.acc_oracle_separate_pct:.2f} | {r.gap_router_to_shared_pp:+.2f} | {r.gap_shared_to_separate_pp:+.2f} |"
+            )
+
+    if rq3_df is not None and not rq3_df.empty:
+        lines.extend([
+            "",
+            "## RQ3. Replay online theo ngưỡng 10% khóa trên dev_cal (chỉ thời gian xử lý)",
+            "",
+            "| Điều kiện | Policy | Đúng kịp M0 (%) | Đúng kịp M15 (%) | Quota thực (%) | CNN/biển | Mean (ms) | P95 (ms) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in rq3_df.itertuples(index=False):
+            lines.append(
+                f"| {r.condition} | {r.label} | {r.timely_acc_m0_pct:.2f} | {r.timely_acc_m15_pct:.2f} | "
+                f"{r.actual_defer_rate_pct:.2f} | {r.cnn_passes_per_track:.3f} | {r.mean_ms:.3f} | {r.p95_ms:.3f} |"
+            )
+
+    lines.extend([
+        "",
+        "![Hình 1](figure1_dual_oracle_bounds.png)",
+        "",
+        "![Hình 2](figure2_timely_accuracy_cost.png)",
+    ])
+    out_file = out_dir / "proposal_summary.md"
     out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_file

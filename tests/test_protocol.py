@@ -1057,10 +1057,11 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(list(src_by_pol["confidence__mean"]), ["reused_old_log"])
             self.assertEqual(list(src_by_pol["ridge_basic__mean"]), ["remeasured_online"])
 
-            # Delete one old .npz cache file and verify checkpoint regeneration recovers cleanly without retraining.
+            # Delete old .npz cache files and verify checkpoint regeneration recovers cleanly without retraining.
             old_npz_files = sorted((old_out / "cache/17").glob("*.npz"))
             self.assertTrue(len(old_npz_files) >= 1)
-            old_npz_files[0].unlink()
+            for npz_p in old_npz_files:
+                npz_p.unlink()
             rec_regen = recover_or_build_seed_cache(
                 root, table[COLUMNS], bench_cfg, 17, split_sha, torch.device("cpu"),
                 new_out, old_results=old_out, required_pairs=req_pairs,
@@ -1072,6 +1073,443 @@ class ProtocolTest(unittest.TestCase):
             nb = json.loads(nb_path.read_text(encoding="utf-8"))
             code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
             self.assertEqual(len(code_cells), 6)
+
+    def test_proposal_inventory_exclusions_duplicates_and_roi_crop_corr(self):
+        from voi.data import inventory_tracks
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rows = []
+            # 3 valid tracks across 2 classes with varied crop sizes and ROI sizes.
+            for cls in (0, 1):
+                (root / f"Train/{cls}").mkdir(parents=True, exist_ok=True)
+                for trk in range(2):
+                    w = 20 + 6 * trk + 4 * cls
+                    h = 22 + 4 * trk + 4 * cls
+                    for frame in (0, 15):
+                        nm = f"Train/{cls}/{cls:05d}_{trk:05d}_{frame:05d}.png"
+                        Image.new("RGB", (w, h), (30 + 50 * cls, 10 + 40 * trk, 20 + frame)).save(root / nm)
+                        rows.append((cls, nm, 2, 2, w - 2, h - 2))
+            # 1 missing pair (frame15 file missing on disk)
+            nm_miss = "Train/0/00000_00050_00000.png"
+            Image.new("RGB", (24, 24), (1, 2, 3)).save(root / nm_miss)
+            rows.append((0, nm_miss, 2, 2, 20, 20))
+            rows.append((0, "Train/0/00000_00050_00015.png", 2, 2, 20, 20))
+            # 1 identity conflict (label=1 while filename/parent say class 0)
+            for frame in (0, 15):
+                nm_id = f"Train/0/00000_00051_{frame:05d}.png"
+                Image.new("RGB", (24, 24), (9, 8, 7 + frame)).save(root / nm_id)
+                rows.append((1, nm_id, 2, 2, 20, 20))
+            # 1 invalid ROI
+            for frame in (0, 15):
+                nm_roi = f"Train/0/00000_00052_{frame:05d}.png"
+                Image.new("RGB", (24, 24), (15, 25, 35 + frame)).save(root / nm_roi)
+                rows.append((0, nm_roi, 10, 10, 8, 20))
+            # 1 duplicate image content of (0, 0)
+            for frame in (0, 15):
+                nm_dup = f"Train/1/00001_00053_{frame:05d}.png"
+                with Image.open(root / f"Train/0/00000_00000_{frame:05d}.png") as im:
+                    im.save(root / nm_dup)
+                rows.append((1, nm_dup, 2, 2, 16, 18))
+
+            pd.DataFrame(rows, columns=["ClassId", "Path", "Roi.X1", "Roi.Y1", "Roi.X2", "Roi.Y2"]).to_csv(
+                root / "Train.csv", index=False
+            )
+            valid_df, excl_df, cls_df, summary = inventory_tracks(root)
+            self.assertEqual(len(valid_df), 4)
+            self.assertTrue({"missing_pair", "identity_conflict", "invalid_roi", "duplicate_image_content"}.issubset(
+                set(excl_df["category"])
+            ))
+            self.assertEqual(summary["excluded_by_category"]["missing_pair"], 1)
+            self.assertEqual(summary["excluded_by_category"]["duplicate_image_content"], 1)
+            self.assertIsNotNone(summary["roi_crop_corr_all_valid"]["pearson_r"])
+            self.assertGreater(summary["roi_crop_corr_all_valid"]["pearson_r"], 0.9)
+            self.assertEqual(int(cls_df["valid_tracks"].sum()), 4)
+
+    def test_proposal_pilot_exclusion_3fold_disjoint_and_budget_k(self):
+        from voi.data import build_proposal_manifest, identify_pilot_tracks, inventory_tracks
+        from voi.proposal_pipeline import create_synthetic_proposal_dataset, make_proposal_config
+
+        self.assertEqual([budget_k(333, 0.10), budget_k(333, 0.10), budget_k(334, 0.10)], [33, 33, 33])
+        cfg = make_proposal_config("full", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            synth = create_synthetic_proposal_dataset(root, n_classes=4, tracks_per_class=12, seed=17)
+            valid_df, excl_df, _, _ = inventory_tracks(root, cfg)
+
+            # Unverified pilot info must NOT fabricate 261 tracks.
+            unverified = identify_pilot_tracks(root, cfg)
+            self.assertFalse(unverified["verified"])
+            self.assertEqual(unverified["n_pilot"], 0)
+
+            pilot_info = identify_pilot_tracks(root, cfg, pilot_manifest_path=synth["pilot_manifest_path"])
+            self.assertTrue(pilot_info["verified"])
+            self.assertEqual(pilot_info["n_pilot"], 8)
+
+            # Also verify reconstruction-by-checksum rejects mismatched sha on clean dataset.
+            clean_root = Path(d) / "clean_data"
+            _write_synthetic_gtsrb(clean_root, classes=(0, 1), tracks_per_class=8, size=16)
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                identify_pilot_tracks(clean_root, cfg, expected_pilot_sha="0" * 64)
+
+            pool, _, rare_df, split_sum = build_proposal_manifest(valid_df, pilot_info, cfg, exclusions_df=excl_df)
+            pilot_set = set(pilot_info["pilot_ids"])
+            self.assertTrue(set(pool["track_id"]).isdisjoint(pilot_set))
+            self.assertEqual(sum(split_sum["fold_test_sizes"].values()), len(pool))
+            self.assertEqual(len(pool["tie_break_key"].unique()), len(pool))
+            for f in range(3):
+                role_col = f"fold_{f}_role"
+                self.assertEqual(set(pool[role_col]), {"test", "backbone_train", "backbone_val", "dev_fit", "dev_cal"})
+
+            # Check rare class count 1-4 handling logs exceptions without dropping tracks.
+            tiny = valid_df.iloc[:3].copy()
+            tiny["class_id"] = 42
+            tiny["track_id"] = [f"00042_{i:05d}" for i in range(3)]
+            tiny["frame0_pixel_sha"] = [f"tiny_f0_{i}" for i in range(3)]
+            tiny["frame15_pixel_sha"] = [f"tiny_f15_{i}" for i in range(3)]
+            tiny_pool, _, tiny_rare, _ = build_proposal_manifest(
+                pd.concat([valid_df, tiny], ignore_index=True), pilot_info, cfg
+            )
+            self.assertIn(42, set(tiny_pool["class_id"]))
+            self.assertTrue((tiny_rare["class_id"] == 42).any())
+
+    def test_proposal_cache_and_checkpoint_rejects_wrong_fold_or_pilot(self):
+        from voi.backbone import cached_fold_frames, fold_checkpoint_meta, prepare_fold_model, validate_fold_cache_file
+        from voi.proposal_pipeline import create_synthetic_proposal_dataset, make_proposal_config
+
+        cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            fold_dir = Path(d) / "fold_0"
+            create_synthetic_proposal_dataset(root, n_classes=2, tracks_per_class=6, seed=17)
+            from voi.data import inventory_tracks
+            valid_df, _, _, _ = inventory_tracks(root, cfg)
+            tr_fit = valid_df.iloc[:4].reset_index(drop=True)
+            tr_val = valid_df.iloc[4:6].reset_index(drop=True)
+            inf_tbl = valid_df.iloc[6:10].reset_index(drop=True)
+
+            meta0 = fold_checkpoint_meta(
+                cfg, fold_id=0, seed=17, train_ids=tr_fit.track_id.tolist(),
+                val_ids=tr_val.track_id.tolist(), code_sha="c1", config_sha="cfg1", data_sha="d1",
+            )
+            model, ckpt_sha, _, _ = prepare_fold_model(
+                root, tr_fit, tr_val, cfg, 0, 17, meta0, torch.device("cpu"), fold_dir, lambda *_: None
+            )
+            # Wrong fold metadata must raise when loading the saved checkpoint.
+            meta1 = fold_checkpoint_meta(
+                cfg, fold_id=1, seed=17, train_ids=tr_fit.track_id.tolist(),
+                val_ids=tr_val.track_id.tolist(), code_sha="c1", config_sha="cfg1", data_sha="d1",
+            )
+            with self.assertRaisesRegex(ValueError, "Incompatible fold checkpoint"):
+                prepare_fold_model(
+                    root, tr_fit, tr_val, cfg, 1, 17, meta1, torch.device("cpu"), fold_dir, lambda *_: None
+                )
+
+            ident = {"checkpoint_sha": ckpt_sha}
+            cached_fold_frames(root, inf_tbl, model, torch.device("cpu"), cfg, fold_dir / "cache", ident, 0, 0, "clean", lambda: None)
+            npz_path = next((fold_dir / "cache").glob("f0_frame0_clean_*.npz"))
+            row_sha = np.load(npz_path, allow_pickle=False)["row_order_sha"].item()
+            key_hex = np.load(npz_path, allow_pickle=False)["key"].item()
+            with self.assertRaisesRegex(ValueError, "fold mismatch"):
+                validate_fold_cache_file(npz_path, key_hex, expected_fold=1, expected_row_order_sha=row_sha, n_rows=len(inf_tbl))
+            with self.assertRaisesRegex(ValueError, "key mismatch"):
+                validate_fold_cache_file(npz_path, "pilot_bad_key", expected_fold=0, expected_row_order_sha=row_sha, n_rows=len(inf_tbl))
+
+    def test_proposal_anonymous_tiebreak_all_routers_and_invariants(self):
+        from voi.data import anonymous_tie_key
+        from voi.fixed_budget import compare_router_pair_fixed_budget, evaluate_proposal_fixed_budget, verify_proposal_invariants
+        from voi.policies import build_proposal_online_rules
+        from voi.proposal_pipeline import make_proposal_config
+        from voi.routers import PROPOSAL_ALL_ROUTERS, compute_fusion_targets, extract_frame0_features, fit_proposal_routers
+
+        cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+        rng = np.random.default_rng(99)
+        n_fit, n_cal, n_test = 30, 20, 20
+        n_tot = n_fit + n_cal + n_test
+        z0 = rng.normal(size=(n_tot, 43)).astype(np.float32)
+        z15 = rng.normal(size=(n_tot, 43)).astype(np.float32)
+        y = np.arange(n_tot) % 43
+        roi = rng.uniform(3.5, 7.5, size=n_tot)
+        crop = roi + rng.normal(scale=0.1, size=n_tot)
+        tids = [f"00000_{i:05d}" for i in range(n_tot)]
+
+        # Check anonymous tie key is invariant to class and row order.
+        t_keys = [anonymous_tie_key(t, 202604) for t in tids]
+        feat = extract_frame0_features(z0, log_roi_area=roi, log_crop_area=crop)
+        self.assertNotIn("class_id", feat.columns)
+        targ = compute_fusion_targets(z0, z15, y, fusion_mode="mean")
+        df_all = pd.concat([
+            pd.DataFrame({"track_id": tids, "class_id": y, "tie_break_key": t_keys, "condition": "clean_clean", "fold": 0}),
+            feat,
+            targ,
+        ], axis=1)
+
+        dev_fit = df_all.iloc[:n_fit].reset_index(drop=True)
+        dev_cal = df_all.iloc[n_fit:n_fit + n_cal].reset_index(drop=True)
+        test_df = df_all.iloc[n_fit + n_cal:].reset_index(drop=True)
+        # Force tied scores on dev_cal and test to verify identical anonymous tie-break across calibration & offline.
+        test_tied = test_df.copy()
+        test_tied["max_prob"] = 0.5
+        test_tied["margin"] = 0.2
+        bundle, alpha_recs = fit_proposal_routers(dev_fit, dev_cal, cfg, fold=0, seed=17)
+        self.assertEqual(len(alpha_recs), 7 * len(cfg["proposal"]["alpha_grid"]))
+
+        sc_map = bundle.score_frame0(test_tied)
+        for k_name, arr in sc_map.items():
+            test_tied[f"score_{k_name}"] = arr
+        # Verify offline top-k and Rule tie-break agree on tied scores.
+        cal_sc = bundle.score_frame0(dev_cal)
+        for k_name, arr in cal_sc.items():
+            dev_cal[f"score_{k_name}"] = arr
+        rules = build_proposal_online_rules(dev_cal, cfg, router_keys=("confidence", "margin", "g0", "g1_roi"))
+        for rule in rules:
+            if rule.base_router() in ("confidence", "margin", "g0", "g1_roi"):
+                _, def_off, _ = offline_outcomes(rule, test_tied, bundle, seed=17)
+                for idx, row in enumerate(test_tied.itertuples(index=False)):
+                    x = np.array([[row.max_prob, row.margin, row.norm_entropy]], dtype=np.float64)
+                    self.assertEqual(
+                        rule.defer(x, None, row.log_roi_area, row.track_id, bundle, False,
+                                   tie_key=row.tie_break_key, log_crop_area=row.log_crop_area),
+                        bool(def_off[idx]),
+                    )
+
+        # Verify all proposal invariants on non-tied test_df.
+        sc_clean = bundle.score_frame0(test_df)
+        for k_name, arr in sc_clean.items():
+            test_df[f"score_{k_name}"] = arr
+        inv = verify_proposal_invariants(test_df, router_keys=PROPOSAL_ALL_ROUTERS, budget=0.10, group_col="fold")
+        self.assertTrue(inv["all_passed"])
+        cmp_res = compare_router_pair_fixed_budget(test_df, "g1_roi", "margin", budget=0.10, condition="clean_clean")
+        self.assertEqual(cmp_res["only_a_selected"], cmp_res["only_b_selected"])
+        fixed_res = evaluate_proposal_fixed_budget(test_df, budgets=(0.10,), router_keys=PROPOSAL_ALL_ROUTERS)
+        self.assertEqual(len(fixed_res), len(PROPOSAL_ALL_ROUTERS) + 2)
+
+    def test_proposal_rq2_dual_oracle_hand_fixtures(self):
+        from voi.fixed_budget import evaluate_rq2_dual_oracle
+
+        # Fixture 1: strict inequality Oracle_separate > Oracle_shared > Margin at k=2 (N=4, 50%) with identical F0.
+        # All 4 tracks have p0 wrong (p0=1, y=0).
+        # Track 0: g_a=+1, g_b=0  (avg 0.5)
+        # Track 1: g_a=0,  g_b=+1 (avg 0.5)
+        # Track 2: g_a=+1, g_b=+1 (avg 1.0)
+        # Track 3: g_a=0,  g_b=0  (avg 0.0), Margin picks (2, 3) -> avg gain = 0.5*(1+1)/4 = +0.25 (25.0 pp).
+        # Oracle shared picks Track 2 + one of {0,1} -> avg gain = 0.5*(2+1)/4 = +0.375 (37.5 pp).
+        # Oracle separate picks (0, 2) on cond_a and (1, 2) on cond_b -> avg gain = +0.50 (50.0 pp).
+        rows = []
+        gains_a = [1, 0, 1, 0]
+        gains_b = [0, 1, 1, 0]
+        margins = [0.8, 0.7, 0.2, 0.1]  # smallest margin = highest priority -> tracks 3, 2
+        for cond, gains in [("clean_clean", gains_a), ("clean_blur", gains_b)]:
+            for i in range(4):
+                y = 0
+                p0 = 1
+                pf = 0 if gains[i] == 1 else 1
+                rows.append({
+                    "fold": 0, "condition": cond, "track_id": f"t_{i}", "tie_break_key": f"k_{i}",
+                    "class_id": y, "p0": p0, "pf": pf, "max_prob": 0.5, "margin": margins[i], "norm_entropy": 0.5,
+                    "score_confidence": -0.5, "score_margin": -margins[i], "score_g0": -margins[i], "score_g1_roi": -margins[i],
+                })
+        df_strict = pd.DataFrame(rows)
+        pooled_s, _ = evaluate_rq2_dual_oracle(
+            df_strict, condition_pairs=(("clean_clean", "clean_blur"),), router_keys=("margin",), budget=0.50
+        )
+        r = pooled_s.iloc[0]
+        self.assertGreater(r["acc_oracle_separate_pct"], r["acc_oracle_shared_pct"])
+        self.assertGreater(r["acc_oracle_shared_pct"], r["acc_router_pct"])
+        self.assertAlmostEqual(r["gap_shared_to_separate_pp"], 12.5, places=6)
+        self.assertAlmostEqual(r["gap_router_to_shared_pp"], 12.5, places=6)
+
+        # Fixture 2: equal case (cond_a == cond_b -> Oracle_separate == Oracle_shared).
+        df_eq = df_strict[df_strict["condition"] == "clean_clean"].copy()
+        df_eq2 = df_eq.copy()
+        df_eq2["condition"] = "clean_blur"
+        pooled_eq, _ = evaluate_rq2_dual_oracle(
+            pd.concat([df_eq, df_eq2], ignore_index=True),
+            condition_pairs=(("clean_clean", "clean_blur"),), router_keys=("margin",), budget=0.50
+        )
+        self.assertAlmostEqual(pooled_eq.iloc[0]["gap_shared_to_separate_pp"], 0.0, places=9)
+
+        # Fixture 3: mismatched F0 prediction between paired conditions must raise AssertionError.
+        df_bad = df_strict.copy()
+        df_bad.loc[(df_bad["condition"] == "clean_blur") & (df_bad["track_id"] == "t_0"), "p0"] = 2
+        with self.assertRaisesRegex(AssertionError, "Frame-0 mismatch"):
+            evaluate_rq2_dual_oracle(df_bad, condition_pairs=(("clean_clean", "clean_blur"),), router_keys=("margin",), budget=0.50)
+
+    def test_proposal_oof_bootstrap_pooled_and_holm(self):
+        from voi.report import paired_oof_bootstrap, paired_rq2_oracle_bootstrap
+
+        # Unequal fold sizes: fold 0 has 10 tracks, fold 1 has 20 tracks (total N=30).
+        rows = []
+        for f, n_f in [(0, 10), (1, 20)]:
+            for cond in ("clean_clean", "clean_blur"):
+                for i in range(n_f):
+                    y = 0
+                    p0 = 1
+                    pf = 0 if i < 4 else 1
+                    rows.append({
+                        "fold": f,
+                        "condition": cond,
+                        "track_id": f"f{f}_{i:03d}",
+                        "tie_break_key": f"{f:02d}_{i:04d}",
+                        "class_id": y,
+                        "p0": p0,
+                        "pf": pf,
+                        "max_prob": 0.5,
+                        "margin": 0.9 if i < 2 else 0.1,
+                        "norm_entropy": 0.5,
+                        "score_confidence": 0.1,
+                        "score_margin": -0.9 if i < 2 else -0.1,
+                        "score_g0": 0.5 if i < 2 else -0.5,
+                        "score_g1_roi": 1.0 if i < 2 else -1.0,
+                    })
+        oof = pd.DataFrame(rows)
+        boot_df = paired_oof_bootstrap(
+            oof,
+            contrasts=[
+                ("g1_roi", "margin", "H1", "primary"),
+                ("g1_roi", "g0", "ROI", "secondary"),
+                ("g0", "margin", "G0", "secondary"),
+            ],
+            condition="clean_clean",
+            budget=0.10,
+            n_bootstrap=60,
+            bootstrap_seed=17,
+        )
+        self.assertEqual(int(boot_df["n_tracks"].iloc[0]), 30)
+        h1 = boot_df[boot_df["family"] == "primary"].iloc[0]
+        # Fold 0 (k=1): g1_roi picks i=0 (+1), margin picks i=2 (+1) -> diff=0.
+        # Fold 1 (k=2): g1_roi picks i=0,1 (+2), margin picks i=2,3 (+2) -> diff=0.
+        self.assertAlmostEqual(h1["diff_pp"], 0.0)
+        self.assertTrue(np.isnan(h1["p_holm"]))
+        sec = boot_df[boot_df["family"] == "secondary"]
+        self.assertTrue(sec["p_holm"].notna().all())
+
+        rq2_boot = paired_rq2_oracle_bootstrap(
+            oof, condition_pairs=(("clean_clean", "clean_blur"),), routers=("margin", "g1_roi"),
+            budget=0.10, n_bootstrap=40, bootstrap_seed=17
+        )
+        self.assertEqual(len(rq2_boot), 2)
+        self.assertTrue((rq2_boot["acc_oracle_separate_pct"] >= rq2_boot["acc_oracle_shared_pct"] - 1e-9).all())
+
+    def test_proposal_rq3_online_spies_and_timely_metrics(self):
+        from voi.report import summarize_rq3_online
+        from voi.routers import ProposalRouterBundle
+        from voi.routers import FastLinear
+
+        cfg = dict(image_size=16, normalize_mean=[0] * 3, normalize_std=[1] * 3, local_contrast_window=3)
+        conv = torch.nn.Conv2d(3, 4, kernel_size=1, bias=False)
+        with torch.no_grad():
+            conv.weight.zero_()
+            conv.weight[0, 0, 0, 0] = 1.0
+            conv.weight[1, 1, 0, 0] = 1.0
+        model = torch.nn.Sequential(torch.nn.AdaptiveAvgPool2d(1), conv, torch.nn.Flatten()).eval()
+
+        bundle = ProposalRouterBundle(
+            predictors={"g1_roi": FastLinear(weights=[0.0, 0.0, 0.0, 1.0], bias=0.0)},
+            selected_alphas={"g1_roi": 1.0},
+            fold=0,
+            seed=17,
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            Image.new("RGB", (16, 16), (200, 10, 0)).save(path / "f0.png")
+            Image.new("RGB", (16, 16), (10, 200, 0)).save(path / "f15.png")
+            online = Online(path, model, torch.device("cpu"), cfg)
+
+            # g1_roi early exit (score = 3.0 <= cutoff 5.0): 1 read, 1 infer, 0 quality, 0 read15.
+            r_early = Rule("g1_roi__mean", family="defer1", router="g1_roi", cutoff=5.0, tie_id="zzz",
+                           use_budget_cutoff=True, use_tie_key=True)
+            tp = TrackPaths("t1", "f0.png", "must-not-open.png", log_roi_area=3.0, condition="clean_clean", tie_break_key="aaa")
+            with patch("voi.benchmark.quality", wraps=quality) as q_spy, patch.object(
+                online, "read", wraps=online.read
+            ) as read_spy, patch.object(online, "infer", wraps=online.infer) as infer_spy:
+                res_early = online.track(tp, ("clean", "clean"), r_early, bundle)
+            self.assertEqual((q_spy.call_count, read_spy.call_count, infer_spy.call_count, res_early["n_cnn_passes"], res_early["n_read15"]),
+                             (0, 1, 1, 1, 0))
+
+            # frame15 uses 1 CNN pass and 0% timely at Milestone 0.
+            tp15 = TrackPaths("t1", "must-not-open.png", "f15.png", log_roi_area=3.0, condition="clean_clean", tie_break_key="aaa")
+            with patch.object(online, "read", wraps=online.read) as r15_spy, patch.object(
+                online, "infer", wraps=online.infer
+            ) as i15_spy:
+                res_f15 = online.track(tp15, ("clean", "clean"), Rule("frame15", family="fixed", router="frame15"), bundle)
+            self.assertEqual((r15_spy.call_count, i15_spy.call_count, res_f15["n_cnn_passes"], res_f15["n_read15"]), (1, 1, 1, 1))
+
+            rq3_df, _ = summarize_rq3_online(pd.DataFrame([
+                {"fold": 0, "condition": "clean_clean", "policy": "frame15", "router": "frame15",
+                 "correct": True, "defer": True, "n_cnn_passes": 1, "latency_ms": 1.0},
+                {"fold": 0, "condition": "clean_clean", "policy": "g1_roi__mean", "router": "g1_roi",
+                 "correct": True, "defer": False, "n_cnn_passes": 1, "latency_ms": 0.9},
+            ]))
+            f15_row = rq3_df[rq3_df["policy"] == "frame15"].iloc[0]
+            self.assertAlmostEqual(f15_row["timely_acc_m0_pct"], 0.0)
+            self.assertAlmostEqual(f15_row["timely_acc_m15_pct"], 100.0)
+            self.assertAlmostEqual(f15_row["cnn_passes_per_track"], 1.0)
+
+    def test_proposal_pilot_clean_replay_and_tiebreak_diff(self):
+        from voi.proposal_pipeline import create_synthetic_proposal_dataset, make_proposal_config, run_pilot_clean_replay
+
+        cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            out_dir = Path(d) / "out"
+            synth = create_synthetic_proposal_dataset(root, n_classes=4, tracks_per_class=10, seed=17)
+            pilot_man = pd.read_csv(synth["pilot_manifest_path"], dtype={"track_id": str})
+            rng = np.random.default_rng(7)
+            logits_override = {
+                (0, "clean"): rng.normal(size=(len(pilot_man), 43)).astype(np.float32),
+                (15, "clean"): rng.normal(size=(len(pilot_man), 43)).astype(np.float32),
+            }
+            res = run_pilot_clean_replay(
+                root, cfg, out_dir, pilot_manifest_path=synth["pilot_manifest_path"],
+                pool_n=32, override_clean_logits=logits_override
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertTrue((out_dir / "pilot_replay/pilot_clean_k26.csv").is_file())
+            self.assertTrue((out_dir / "pilot_replay/pilot_tiebreak_replay.csv").is_file())
+            self.assertTrue((out_dir / "pilot_replay/pilot_pairwise_disagreement.csv").is_file())
+
+    def test_proposal_end_to_end_notebook_cells_and_resume(self):
+        nb_path = Path(__file__).resolve().parents[1] / "notebooks/run_voi_defer.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        self.assertEqual(len(code_cells), 6)
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d) / "proposal_smoke"
+            env_patch = {
+                "VOI_RUN_MODE": "smoke_test",
+                "VOI_SMOKE_DATA_MODE": "synthetic",
+                "VOI_PROPOSAL_OUT": str(out_dir),
+                "VOI_SKIP_PIP_INSTALL": "1",
+            }
+            with patch.dict("os.environ", env_patch):
+                ns = {"__name__": "__main__"}
+                for cell in code_cells:
+                    exec("".join(cell["source"]), ns)
+
+            for fname in (
+                "manifest.csv", "inventory_exclusions.csv", "inventory_class_counts.csv",
+                "rare_class_exceptions.csv", "protocol_lock.json", "oof_tracks.parquet",
+                "table1_data_split.csv", "table2_clean_accuracy.csv",
+                "figure1_dual_oracle_bounds.png", "figure2_timely_accuracy_cost.png",
+                "proposal_summary.md", "eta_estimate.json", "status.json",
+            ):
+                self.assertTrue((out_dir / fname).is_file(), f"Missing proposal output: {fname}")
+
+            status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertTrue(status["complete"])
+
+            # Incomplete fold status check: remove fold_2/fold_done.json -> stage5 reports complete=False.
+            done2 = out_dir / "folds/fold_2/fold_done.json"
+            done2_backup = done2.read_text(encoding="utf-8")
+            done2.unlink()
+            from voi.proposal_pipeline import stage5_verify_and_export
+            inc = stage5_verify_and_export(ns["ctx"], ns["s1"], ns["s2"], ns["s3"], ns["s4"])
+            self.assertFalse(inc["complete"])
+            self.assertEqual(inc["missing_folds"], [2])
+            done2.write_text(done2_backup, encoding="utf-8")
 
 
 if __name__ == "__main__":

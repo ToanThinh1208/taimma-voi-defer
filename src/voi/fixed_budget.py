@@ -61,7 +61,7 @@ def tie_hash_u64(track_ids) -> np.ndarray:
     return np.asarray(hashes, dtype=np.uint64)
 
 
-def rank_priorities(scores, track_ids) -> np.ndarray:
+def rank_priorities(scores, track_ids, tie_keys=None) -> np.ndarray:
     """Assign strict priority ranks 0..N-1 (0 = highest priority to defer)."""
     scores_f64 = np.asarray(scores, dtype=np.float64)
     ids_arr = np.asarray(list(track_ids), dtype=object)
@@ -72,15 +72,21 @@ def rank_priorities(scores, track_ids) -> np.ndarray:
         return np.empty(0, dtype=np.int64)
     if not np.all(np.isfinite(scores_f64)):
         raise ValueError("Router scores contain non-finite values")
-    tie_hashes = tie_hash_u64(ids_arr)
-    order = np.lexsort((np.arange(n, dtype=np.int64), tie_hashes, -scores_f64))
+    if tie_keys is not None:
+        tk_arr = np.asarray([str(t) for t in tie_keys], dtype=str)
+        if len(tk_arr) != n:
+            raise ValueError("tie_keys must have the same length as scores")
+        order = np.lexsort((np.arange(n, dtype=np.int64), tk_arr, -scores_f64))
+    else:
+        tie_hashes = tie_hash_u64(ids_arr)
+        order = np.lexsort((np.arange(n, dtype=np.int64), tie_hashes, -scores_f64))
     prio = np.empty(n, dtype=np.int64)
     prio[order] = np.arange(n, dtype=np.int64)
     return prio
 
 
-def select_topk_mask(scores, track_ids, k: int) -> np.ndarray:
-    """Select exact top-k tracks using Frame-0 score and deterministic hash tie-break."""
+def select_topk_mask(scores, track_ids, k: int, tie_keys=None) -> np.ndarray:
+    """Select exact top-k tracks using Frame-0 score and deterministic tie-break."""
     scores_f64 = np.asarray(scores, dtype=np.float64)
     n = len(scores_f64)
     k_int = int(k)
@@ -91,7 +97,7 @@ def select_topk_mask(scores, track_ids, k: int) -> np.ndarray:
     elif k_int == n:
         mask = np.ones(n, dtype=bool)
     else:
-        mask = rank_priorities(scores_f64, track_ids) < k_int
+        mask = rank_priorities(scores_f64, track_ids, tie_keys=tie_keys) < k_int
     if int(mask.sum()) != k_int:
         raise AssertionError(f"Expected {k_int} selected tracks, got {int(mask.sum())}")
     return mask
@@ -307,3 +313,501 @@ def verify_sandbox_csv(sandbox_csv_path) -> pd.DataFrame | None:
     df = pd.read_csv(path)
     df["method_label"] = "quota điều chỉnh ngẫu nhiên"
     return df
+
+
+def proposal_router_scores(df: pd.DataFrame, router_keys=None) -> dict[str, np.ndarray]:
+    """Extract Frame-0 priority scores for proposal routers (higher = higher priority to defer)."""
+    from .routers import PROPOSAL_ALL_ROUTERS
+
+    keys = tuple(router_keys) if router_keys is not None else PROPOSAL_ALL_ROUTERS
+    out: dict[str, np.ndarray] = {}
+    for key in keys:
+        col = f"score_{key}"
+        if col in df.columns:
+            out[key] = df[col].to_numpy(dtype=np.float64)
+        elif key == "confidence":
+            out[key] = (
+                df["confidence_score"].to_numpy(dtype=np.float64)
+                if "confidence_score" in df.columns
+                else -df["max_prob"].to_numpy(dtype=np.float64)
+            )
+        elif key == "margin":
+            out[key] = (
+                df["margin_score"].to_numpy(dtype=np.float64)
+                if "margin_score" in df.columns
+                else -df["margin"].to_numpy(dtype=np.float64)
+            )
+        elif key == "max_logit_norm":
+            out[key] = df["max_logit_norm"].to_numpy(dtype=np.float64)
+        elif key == "g0":
+            c = "g0_mean" if "g0_mean" in df.columns else ("ridge_score" if "ridge_score" in df.columns else "g0")
+            out[key] = df[c].to_numpy(dtype=np.float64)
+        elif key == "g1_roi":
+            c = "g1_roi_mean" if "g1_roi_mean" in df.columns else "g1_roi"
+            out[key] = df[c].to_numpy(dtype=np.float64)
+        else:
+            raise KeyError(f"Missing Frame-0 score column {col!r} for router {key!r}")
+    return out
+
+
+def _tie_keys_from_df(df: pd.DataFrame) -> np.ndarray | None:
+    if "tie_break_key" in df.columns:
+        return df["tie_break_key"].astype(str).to_numpy()
+    return None
+
+
+def evaluate_proposal_fixed_budget(
+    oof_df: pd.DataFrame,
+    budgets=(PRIMARY_BUDGET,),
+    router_keys=None,
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Evaluate Random (expected), proposal routers, and Oracle per (group_col, condition, budget)."""
+    from .routers import PROPOSAL_ALL_ROUTERS, PROPOSAL_DISPLAY_LABELS
+
+    if oof_df.empty:
+        return pd.DataFrame()
+    work = oof_df.copy()
+    if group_col not in work.columns:
+        work[group_col] = 0
+    if "condition" not in work.columns:
+        work["condition"] = "clean_clean"
+    keys = tuple(router_keys) if router_keys is not None else PROPOSAL_ALL_ROUTERS
+
+    rows = []
+    for (grp_val, cond), block in work.groupby([group_col, "condition"], sort=True):
+        if block["track_id"].duplicated().any():
+            raise ValueError(f"Duplicate track_id within ({group_col}={grp_val}, condition={cond})")
+        n = len(block)
+        ids = block["track_id"].to_numpy()
+        tie_keys = _tie_keys_from_df(block)
+        y = block["class_id"].to_numpy(dtype=np.int64)
+        p0 = block["p0"].to_numpy(dtype=np.int64)
+        pf = block["pf"].to_numpy(dtype=np.int64)
+        p0_ok = (p0 == y).astype(np.int64)
+        pf_ok = (pf == y).astype(np.int64)
+        gain = pf_ok - p0_ok
+        f0_acc = float(p0_ok.mean())
+        ab_acc = float(pf_ok.mean())
+        scores = proposal_router_scores(block, router_keys=keys)
+
+        for b in budgets:
+            b_val = float(b)
+            k_int = budget_k(n, b_val)
+
+            def _rec(r_key: str, defers: float, fixed: float, intro: float, acc: float) -> dict:
+                net = float(fixed - intro)
+                return {
+                    group_col: int(grp_val),
+                    "condition": str(cond),
+                    "router": r_key,
+                    "label": PROPOSAL_DISPLAY_LABELS.get(r_key, r_key),
+                    "budget": b_val,
+                    "k": int(k_int),
+                    "n_tracks": int(n),
+                    "defers": float(defers),
+                    "defer_rate": float(defers / n),
+                    "accuracy": float(acc),
+                    "f0_accuracy": f0_acc,
+                    "always_both_accuracy": ab_acc,
+                    "fixed_errors": float(fixed),
+                    "introduced_errors": float(intro),
+                    "net_correct_gain": net,
+                    "net_gain_pp": float(100.0 * (acc - f0_acc)),
+                }
+
+            prob = float(k_int) / float(n)
+            rand_fixed = prob * float(np.sum(gain == 1))
+            rand_intro = prob * float(np.sum(gain == -1))
+            rand_acc = f0_acc + prob * (ab_acc - f0_acc)
+            rows.append(_rec("random_expected", float(k_int), rand_fixed, rand_intro, rand_acc))
+
+            for r_key in keys:
+                mask = select_topk_mask(scores[r_key], ids, k_int, tie_keys=tie_keys)
+                fixed = float(np.sum(mask & (gain == 1)))
+                intro = float(np.sum(mask & (gain == -1)))
+                acc = f0_acc + (fixed - intro) / float(n)
+                rows.append(_rec(r_key, float(mask.sum()), fixed, intro, acc))
+
+            oracle_mask = select_topk_mask(gain.astype(np.float64), ids, k_int, tie_keys=tie_keys)
+            o_fixed = float(np.sum(oracle_mask & (gain == 1)))
+            o_intro = float(np.sum(oracle_mask & (gain == -1)))
+            o_acc = f0_acc + (o_fixed - o_intro) / float(n)
+            rows.append(_rec("oracle", float(oracle_mask.sum()), o_fixed, o_intro, o_acc))
+
+    return pd.DataFrame(rows)
+
+
+def compare_router_pair_fixed_budget(
+    oof_df: pd.DataFrame,
+    router_a: str,
+    router_b: str,
+    budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> dict:
+    """Compare exact top-k selections of router_a vs router_b pooled across folds by track count."""
+    sub = oof_df[oof_df["condition"].astype(str) == str(condition)].copy()
+    if sub.empty:
+        raise ValueError(f"No rows for condition={condition!r}")
+    if group_col not in sub.columns:
+        sub[group_col] = 0
+
+    total_n = 0
+    total_k = 0
+    total_correct_a = 0
+    total_correct_b = 0
+    n_only_a = 0
+    n_only_b = 0
+    n_both = 0
+    only_a_fixed = 0
+    only_a_intro = 0
+    only_b_fixed = 0
+    only_b_intro = 0
+    sum_g_only_a = 0
+    sum_g_only_b = 0
+    per_fold = []
+
+    for grp_val, block in sub.groupby(group_col, sort=True):
+        n = len(block)
+        k_int = budget_k(n, float(budget))
+        ids = block["track_id"].to_numpy()
+        tie_keys = _tie_keys_from_df(block)
+        y = block["class_id"].to_numpy(dtype=np.int64)
+        p0 = block["p0"].to_numpy(dtype=np.int64)
+        pf = block["pf"].to_numpy(dtype=np.int64)
+        p0_ok = (p0 == y).astype(np.int64)
+        pf_ok = (pf == y).astype(np.int64)
+        gain = pf_ok - p0_ok
+
+        scores = proposal_router_scores(block, router_keys=(router_a, router_b))
+        m_a = select_topk_mask(scores[router_a], ids, k_int, tie_keys=tie_keys)
+        m_b = select_topk_mask(scores[router_b], ids, k_int, tie_keys=tie_keys)
+
+        only_a = m_a & (~m_b)
+        only_b = m_b & (~m_a)
+        if int(only_a.sum()) != int(only_b.sum()):
+            raise AssertionError(
+                f"Expected |only_A| == |only_B| in {group_col}={grp_val}: {int(only_a.sum())} != {int(only_b.sum())}"
+            )
+
+        c_a = np.where(m_a, pf_ok, p0_ok)
+        c_b = np.where(m_b, pf_ok, p0_ok)
+        diff_fold_acc = float(c_a.mean() - c_b.mean())
+        expected_fold_diff = float((gain[only_a].sum() - gain[only_b].sum()) / float(n))
+        if abs(diff_fold_acc - expected_fold_diff) > 1e-12:
+            raise AssertionError("Accuracy diff != (sum g_onlyA - sum g_onlyB) / N")
+
+        total_n += n
+        total_k += k_int
+        total_correct_a += int(c_a.sum())
+        total_correct_b += int(c_b.sum())
+        n_only_a += int(only_a.sum())
+        n_only_b += int(only_b.sum())
+        n_both += int((m_a & m_b).sum())
+        only_a_fixed += int(np.sum(only_a & (gain == 1)))
+        only_a_intro += int(np.sum(only_a & (gain == -1)))
+        only_b_fixed += int(np.sum(only_b & (gain == 1)))
+        only_b_intro += int(np.sum(only_b & (gain == -1)))
+        sum_g_only_a += int(gain[only_a].sum())
+        sum_g_only_b += int(gain[only_b].sum())
+
+        per_fold.append({
+            group_col: int(grp_val),
+            "n_tracks": int(n),
+            "k": int(k_int),
+            "only_a": int(only_a.sum()),
+            "only_b": int(only_b.sum()),
+            "only_a_fixed": int(np.sum(only_a & (gain == 1))),
+            "only_a_introduced": int(np.sum(only_a & (gain == -1))),
+            "only_b_fixed": int(np.sum(only_b & (gain == 1))),
+            "only_b_introduced": int(np.sum(only_b & (gain == -1))),
+            "diff_pp": float(100.0 * diff_fold_acc),
+        })
+
+    acc_a = total_correct_a / float(total_n)
+    acc_b = total_correct_b / float(total_n)
+    expected_diff = (sum_g_only_a - sum_g_only_b) / float(total_n)
+    if abs((acc_a - acc_b) - expected_diff) > 1e-12:
+        raise AssertionError("Pooled accuracy diff != (sum g_onlyA - sum g_onlyB) / N")
+
+    return {
+        "condition": str(condition),
+        "budget": float(budget),
+        "router_a": str(router_a),
+        "router_b": str(router_b),
+        "n_tracks": int(total_n),
+        "k_total": int(total_k),
+        "acc_a": float(acc_a),
+        "acc_b": float(acc_b),
+        "diff_pp": float(100.0 * (acc_a - acc_b)),
+        "only_a_selected": int(n_only_a),
+        "only_b_selected": int(n_only_b),
+        "both_selected": int(n_both),
+        "only_a_fixed": int(only_a_fixed),
+        "only_a_introduced": int(only_a_intro),
+        "only_b_fixed": int(only_b_fixed),
+        "only_b_introduced": int(only_b_intro),
+        "sum_g_only_a": int(sum_g_only_a),
+        "sum_g_only_b": int(sum_g_only_b),
+        "n_only_a_correct": int((total_correct_a - total_correct_b + sum_g_only_b) if False else sum(
+            int(np.sum(
+                (np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_a], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy()))
+                & (~np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_b], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy()))
+            ))
+            for _, b in sub.groupby(group_col, sort=True)
+        )),
+        "n_only_b_correct": int(sum(
+            int(np.sum(
+                (~np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_a], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy()))
+                & np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_b], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy())
+            ))
+            for _, b in sub.groupby(group_col, sort=True)
+        )),
+        "per_fold": per_fold,
+    }
+
+
+def evaluate_rq2_dual_oracle(
+    oof_df: pd.DataFrame,
+    condition_pairs=(("clean_clean", "clean_blur"), ("blur_clean", "blur_blur")),
+    router_keys=("confidence", "margin", "g0", "g1_roi"),
+    budget: float = PRIMARY_BUDGET,
+    group_col: str = "fold",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Evaluate RQ2 Shared-F0 vs Separate Oracle bounds on F0-matched condition pairs."""
+    work = oof_df.copy()
+    if group_col not in work.columns:
+        work[group_col] = 0
+
+    by_fold_rows = []
+    pooled_rows = []
+
+    for cond_a, cond_b in condition_pairs:
+        pair_label = f"{cond_a} <-> {cond_b}"
+        fold_groups = sorted(work[group_col].unique())
+        accum_n = 0
+        accum_k = 0
+        accum_sep_correct_a = 0
+        accum_sep_correct_b = 0
+        accum_shr_correct_a = 0
+        accum_shr_correct_b = 0
+        accum_sep_fixed_a = 0
+        accum_sep_intro_a = 0
+        accum_sep_fixed_b = 0
+        accum_sep_intro_b = 0
+        accum_shr_fixed_a = 0
+        accum_shr_intro_a = 0
+        accum_shr_fixed_b = 0
+        accum_shr_intro_b = 0
+        accum_sep_overlap = 0
+        accum_sep_union = 0
+        accum_r_correct_a = {r: 0 for r in router_keys}
+        accum_r_correct_b = {r: 0 for r in router_keys}
+        accum_r_shr_overlap = {r: 0 for r in router_keys}
+        accum_r_shr_union = {r: 0 for r in router_keys}
+
+        for grp_val in fold_groups:
+            blk_a = work[(work[group_col] == grp_val) & (work["condition"] == cond_a)].sort_values("track_id").reset_index(drop=True)
+            blk_b = work[(work[group_col] == grp_val) & (work["condition"] == cond_b)].sort_values("track_id").reset_index(drop=True)
+            if blk_a.empty or blk_b.empty:
+                raise ValueError(f"Missing condition rows in {group_col}={grp_val} for pair {pair_label}")
+            if not np.array_equal(blk_a["track_id"].to_numpy(), blk_b["track_id"].to_numpy()):
+                raise ValueError(f"Mismatched track_ids in {group_col}={grp_val} for pair {pair_label}")
+
+            # Verify identical Frame-0 logits/predictions/scores across F0-matched conditions.
+            for col in ("p0", "max_prob", "margin", "norm_entropy"):
+                if col in blk_a.columns and col in blk_b.columns:
+                    if not np.allclose(blk_a[col].to_numpy(dtype=np.float64), blk_b[col].to_numpy(dtype=np.float64), atol=1e-9):
+                        raise AssertionError(f"Frame-0 mismatch in {col} between {cond_a} and {cond_b} (fold={grp_val})")
+
+            scores_a = proposal_router_scores(blk_a, router_keys=router_keys)
+            scores_b = proposal_router_scores(blk_b, router_keys=router_keys)
+            for r_key in router_keys:
+                if not np.allclose(scores_a[r_key], scores_b[r_key], atol=1e-9):
+                    raise AssertionError(f"Frame-0 router score mismatch in {r_key} between {cond_a} and {cond_b}")
+
+            n = len(blk_a)
+            k_int = budget_k(n, float(budget))
+            ids = blk_a["track_id"].to_numpy()
+            tie_keys = _tie_keys_from_df(blk_a)
+            y = blk_a["class_id"].to_numpy(dtype=np.int64)
+            p0 = blk_a["p0"].to_numpy(dtype=np.int64)
+            pf_a = blk_a["pf"].to_numpy(dtype=np.int64)
+            pf_b = blk_b["pf"].to_numpy(dtype=np.int64)
+
+            p0_ok = (p0 == y).astype(np.int64)
+            pf_a_ok = (pf_a == y).astype(np.int64)
+            pf_b_ok = (pf_b == y).astype(np.int64)
+            g_a = pf_a_ok - p0_ok
+            g_b = pf_b_ok - p0_ok
+            g_avg = 0.5 * (g_a.astype(np.float64) + g_b.astype(np.float64))
+
+            m_sep_a = select_topk_mask(g_a.astype(np.float64), ids, k_int, tie_keys=tie_keys)
+            m_sep_b = select_topk_mask(g_b.astype(np.float64), ids, k_int, tie_keys=tie_keys)
+            m_shared = select_topk_mask(g_avg, ids, k_int, tie_keys=tie_keys)
+
+            c_sep_a = np.where(m_sep_a, pf_a_ok, p0_ok)
+            c_sep_b = np.where(m_sep_b, pf_b_ok, p0_ok)
+            c_shr_a = np.where(m_shared, pf_a_ok, p0_ok)
+            c_shr_b = np.where(m_shared, pf_b_ok, p0_ok)
+
+            acc_sep = 0.5 * (float(c_sep_a.mean()) + float(c_sep_b.mean()))
+            acc_shr = 0.5 * (float(c_shr_a.mean()) + float(c_shr_b.mean()))
+            if acc_sep < acc_shr - 1e-12:
+                raise AssertionError(f"RQ2 invariant violated: oracle_separate ({acc_sep}) < oracle_shared ({acc_shr})")
+
+            accum_n += n
+            accum_k += k_int
+            accum_sep_correct_a += int(c_sep_a.sum())
+            accum_sep_correct_b += int(c_sep_b.sum())
+            accum_shr_correct_a += int(c_shr_a.sum())
+            accum_shr_correct_b += int(c_shr_b.sum())
+            accum_sep_fixed_a += int(np.sum(m_sep_a & (g_a == 1)))
+            accum_sep_intro_a += int(np.sum(m_sep_a & (g_a == -1)))
+            accum_sep_fixed_b += int(np.sum(m_sep_b & (g_b == 1)))
+            accum_sep_intro_b += int(np.sum(m_sep_b & (g_b == -1)))
+            accum_shr_fixed_a += int(np.sum(m_shared & (g_a == 1)))
+            accum_shr_intro_a += int(np.sum(m_shared & (g_a == -1)))
+            accum_shr_fixed_b += int(np.sum(m_shared & (g_b == 1)))
+            accum_shr_intro_b += int(np.sum(m_shared & (g_b == -1)))
+            accum_sep_overlap += int(np.sum(m_sep_a & m_sep_b))
+            accum_sep_union += int(np.sum(m_sep_a | m_sep_b))
+
+            sep_jacc = float(np.sum(m_sep_a & m_sep_b) / max(1, np.sum(m_sep_a | m_sep_b)))
+            for r_key in router_keys:
+                m_r = select_topk_mask(scores_a[r_key], ids, k_int, tie_keys=tie_keys)
+                c_r_a = np.where(m_r, pf_a_ok, p0_ok)
+                c_r_b = np.where(m_r, pf_b_ok, p0_ok)
+                acc_r = 0.5 * (float(c_r_a.mean()) + float(c_r_b.mean()))
+                if acc_shr < acc_r - 1e-12:
+                    raise AssertionError(
+                        f"RQ2 invariant violated: oracle_shared ({acc_shr}) < {r_key} ({acc_r})"
+                    )
+                accum_r_correct_a[r_key] += int(c_r_a.sum())
+                accum_r_correct_b[r_key] += int(c_r_b.sum())
+                accum_r_shr_overlap[r_key] += int(np.sum(m_r & m_shared))
+                accum_r_shr_union[r_key] += int(np.sum(m_r | m_shared))
+
+                by_fold_rows.append({
+                    group_col: int(grp_val),
+                    "pair": pair_label,
+                    "cond_a": cond_a,
+                    "cond_b": cond_b,
+                    "router": r_key,
+                    "n_tracks": int(n),
+                    "k": int(k_int),
+                    "acc_router_pct": 100.0 * acc_r,
+                    "acc_oracle_shared_pct": 100.0 * acc_shr,
+                    "acc_oracle_separate_pct": 100.0 * acc_sep,
+                    "gap_router_to_shared_pp": 100.0 * (acc_shr - acc_r),
+                    "gap_shared_to_separate_pp": 100.0 * (acc_sep - acc_shr),
+                    "sep_ab_overlap": int(np.sum(m_sep_a & m_sep_b)),
+                    "sep_ab_jaccard": sep_jacc,
+                    "router_shared_overlap": int(np.sum(m_r & m_shared)),
+                    "router_shared_jaccard": float(np.sum(m_r & m_shared) / max(1, np.sum(m_r | m_shared))),
+                })
+
+        acc_sep_pool = 0.5 * (accum_sep_correct_a + accum_sep_correct_b) / float(accum_n)
+        acc_shr_pool = 0.5 * (accum_shr_correct_a + accum_shr_correct_b) / float(accum_n)
+        sep_jacc_pool = float(accum_sep_overlap / max(1, accum_sep_union))
+        for r_key in router_keys:
+            acc_r_pool = 0.5 * (accum_r_correct_a[r_key] + accum_r_correct_b[r_key]) / float(accum_n)
+            pooled_rows.append({
+                "pair": pair_label,
+                "cond_a": cond_a,
+                "cond_b": cond_b,
+                "router": r_key,
+                "n_tracks": int(accum_n),
+                "k_total": int(accum_k),
+                "acc_router_pct": 100.0 * acc_r_pool,
+                "acc_oracle_shared_pct": 100.0 * acc_shr_pool,
+                "acc_oracle_separate_pct": 100.0 * acc_sep_pool,
+                "gap_router_to_shared_pp": 100.0 * (acc_shr_pool - acc_r_pool),
+                "gap_shared_to_separate_pp": 100.0 * (acc_sep_pool - acc_shr_pool),
+                "total_gap_router_to_separate_pp": 100.0 * (acc_sep_pool - acc_r_pool),
+                "sep_ab_overlap": int(accum_sep_overlap),
+                "sep_ab_jaccard": sep_jacc_pool,
+                "router_shared_overlap": int(accum_r_shr_overlap[r_key]),
+                "router_shared_jaccard": float(accum_r_shr_overlap[r_key] / max(1, accum_r_shr_union[r_key])),
+                "sep_fixed_a": int(accum_sep_fixed_a),
+                "sep_introduced_a": int(accum_sep_intro_a),
+                "sep_fixed_b": int(accum_sep_fixed_b),
+                "sep_introduced_b": int(accum_sep_intro_b),
+                "shared_fixed_a": int(accum_shr_fixed_a),
+                "shared_introduced_a": int(accum_shr_intro_a),
+                "shared_fixed_b": int(accum_shr_fixed_b),
+                "shared_introduced_b": int(accum_shr_intro_b),
+            })
+
+    return pd.DataFrame(pooled_rows), pd.DataFrame(by_fold_rows)
+
+
+def verify_proposal_invariants(
+    oof_df: pd.DataFrame,
+    router_keys,
+    budget: float = PRIMARY_BUDGET,
+    condition_pairs=None,
+    group_col: str = "fold",
+    rng_seed: int = 17,
+) -> dict:
+    """Verify exact k=0, k=N, |only_A|==|only_B|, gain identity, label/F15 invariance, and RQ2 bounds."""
+    keys = tuple(router_keys)
+    work = oof_df.copy()
+    if group_col not in work.columns:
+        work[group_col] = 0
+    if "condition" not in work.columns:
+        work["condition"] = "clean_clean"
+
+    rng = np.random.default_rng(rng_seed)
+    blocks_checked = 0
+    k_values = set()
+
+    for (grp_val, cond), block in work.groupby([group_col, "condition"], sort=True):
+        blocks_checked += 1
+        n = len(block)
+        k_int = budget_k(n, float(budget))
+        k_values.add(k_int)
+        ids = block["track_id"].to_numpy()
+        tie_keys = _tie_keys_from_df(block)
+        scores_orig = proposal_router_scores(block, router_keys=keys)
+
+        for b_test, label_tag in [(float(budget), "target"), (0.0, "k=0"), (1.0, "k=N")]:
+            k_test = budget_k(n, b_test)
+            rows_k = evaluate_proposal_fixed_budget(block, budgets=(b_test,), router_keys=keys, group_col=group_col)
+            for rec in rows_k.to_dict("records"):
+                if not np.isclose(rec["defers"], float(k_test), atol=1e-12):
+                    raise AssertionError(f"{label_tag} defer mismatch in {grp_val}/{cond}/{rec['router']}")
+                if b_test == 0.0 and not np.isclose(rec["accuracy"], rec["f0_accuracy"], atol=1e-12):
+                    raise AssertionError(f"k=0 mismatch in {grp_val}/{cond}/{rec['router']}")
+                if b_test == 1.0 and not np.isclose(rec["accuracy"], rec["always_both_accuracy"], atol=1e-12):
+                    raise AssertionError(f"k=N mismatch in {grp_val}/{cond}/{rec['router']}")
+
+        # Permuting labels and Frame-15 predictions must leave Frame-0 scores and top-k masks invariant.
+        perm = rng.permutation(n)
+        shuffled = block.copy()
+        shuffled["class_id"] = block["class_id"].to_numpy()[perm]
+        for col in ("p15", "pf", "gain"):
+            if col in shuffled.columns:
+                shuffled[col] = block[col].to_numpy()[perm]
+        scores_shuf = proposal_router_scores(shuffled, router_keys=keys)
+        for r_key in keys:
+            m_orig = select_topk_mask(scores_orig[r_key], ids, k_int, tie_keys=tie_keys)
+            m_shuf = select_topk_mask(scores_shuf[r_key], ids, k_int, tie_keys=tie_keys)
+            if not np.array_equal(m_orig, m_shuf):
+                raise AssertionError(f"Label/F15 leakage in {r_key} for {grp_val}/{cond}")
+
+    if "clean_clean" in set(work["condition"].astype(str)) and "g1_roi" in keys and "margin" in keys:
+        compare_router_pair_fixed_budget(work, "g1_roi", "margin", budget=budget, condition="clean_clean", group_col=group_col)
+        if "g0" in keys:
+            compare_router_pair_fixed_budget(work, "g1_roi", "g0", budget=budget, condition="clean_clean", group_col=group_col)
+
+    if condition_pairs:
+        present = set(work["condition"].astype(str))
+        valid_pairs = [(a, b) for a, b in condition_pairs if a in present and b in present]
+        if valid_pairs:
+            rq2_keys = tuple(r for r in ("confidence", "margin", "g0", "g1_roi") if r in keys)
+            if rq2_keys:
+                evaluate_rq2_dual_oracle(work, condition_pairs=valid_pairs, router_keys=rq2_keys, budget=budget, group_col=group_col)
+
+    return {"blocks_checked": blocks_checked, "k_values": sorted(k_values), "all_passed": True}

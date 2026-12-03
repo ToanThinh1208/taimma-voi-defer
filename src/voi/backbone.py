@@ -210,3 +210,258 @@ def cached_frames(root, table, model, device, cfg, folder, identity, frame, mode
     np.savez(tmp, key=key, logits=logits, q=q)
     os.replace(tmp, path)
     return logits, q
+
+
+def _fold_recipe_cfg(cfg: dict) -> dict:
+    recipe_keys = (
+        "epochs", "early_stopping_patience", "learning_rate", "weight_decay",
+        "batch_size", "imagenet", "amp", "train_val_fraction",
+    )
+    recipe_cfg = {k: cfg[k] for k in recipe_keys}
+    recipe_cfg["train_augment"] = bool(cfg.get("train_augment", False))
+    recipe_cfg["label_smoothing"] = float(cfg.get("label_smoothing", 0.0))
+    return recipe_cfg
+
+
+def fold_checkpoint_meta(
+    cfg: dict,
+    fold_id: int,
+    seed: int,
+    train_ids,
+    val_ids,
+    code_sha: str,
+    config_sha: str,
+    data_sha: str,
+) -> dict:
+    """Bind fold checkpoint identity to fold, train/val IDs, recipe, preprocessing, code, and data."""
+    p_cfg = cfg.get("proposal", cfg)
+    return {
+        "architecture": "resnet18",
+        "classes": 43,
+        "fold": int(fold_id),
+        "seed": int(seed),
+        "train_ids_sha": digest(sorted(str(t) for t in train_ids)),
+        "val_ids_sha": digest(sorted(str(t) for t in val_ids)),
+        "frames_used": ["frame0_clean", "frame15_clean"],
+        "crop": cfg["crop"],
+        "normalize_mean": list(cfg["normalize_mean"]),
+        "normalize_std": list(cfg["normalize_std"]),
+        "image_size": int(cfg["image_size"]),
+        "fusion": str(p_cfg.get("primary_fusion", cfg.get("fusion", "mean"))),
+        "recipe_sha": digest(_fold_recipe_cfg(cfg)),
+        "code_sha": str(code_sha),
+        "config_sha": str(config_sha),
+        "data_sha": str(data_sha),
+    }
+
+
+def prepare_fold_model(
+    root: Path,
+    tr_fit,
+    tr_val,
+    cfg: dict,
+    fold_id: int,
+    seed: int,
+    meta: dict,
+    device: torch.device,
+    folder: Path,
+    progress,
+):
+    """Train or resume a single fold ResNet-18 backbone strictly validating fold/train/val/recipe metadata."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "checkpoint.pt"
+
+    if path.exists():
+        state = torch.load(path, weights_only=True, map_location="cpu")
+        if state.get("meta") != meta:
+            raise ValueError(
+                f"Incompatible fold checkpoint metadata at {path} for fold={fold_id}; "
+                "refusing to reuse checkpoint from another fold, pilot, split, or recipe."
+            )
+        model = make_model(cfg, False)
+        model.load_state_dict(state["state_dict"], strict=True)
+        train_stats = dict(state.get("train_stats", {}))
+    else:
+        torch.manual_seed(int(seed))
+        model = make_model(cfg, bool(cfg["imagenet"])).to(device)
+        fit_frames = Frames(
+            root,
+            [*tr_fit.frame0, *tr_fit.frame15],
+            list(tr_fit.class_id) * 2,
+            "clean",
+            cfg,
+            augment=bool(cfg.get("train_augment", False)),
+        )
+        fit_loader = DataLoader(
+            fit_frames,
+            batch_size=int(cfg["batch_size"]),
+            shuffle=True,
+            generator=torch.Generator().manual_seed(int(seed) + int(fold_id)),
+        )
+        label_smoothing = float(cfg.get("label_smoothing", 0.0))
+        val_loader = None
+        if len(tr_val) > 0:
+            val_frames = Frames(
+                root,
+                [*tr_val.frame0, *tr_val.frame15],
+                list(tr_val.class_id) * 2,
+                "clean",
+                cfg,
+            )
+            val_loader = DataLoader(val_frames, batch_size=int(cfg["batch_size"]), shuffle=False)
+
+        opt = torch.optim.AdamW(
+            model.parameters(),
+            lr=float(cfg["learning_rate"]),
+            weight_decay=float(cfg["weight_decay"]),
+        )
+        epochs_max = int(cfg["epochs"])
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs_max)
+        use_amp = bool(cfg.get("amp", True) and device.type == "cuda")
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
+        best_val_loss = float("inf")
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        stale = 0
+        epochs_ran = 0
+        patience = int(cfg["early_stopping_patience"])
+        start = time.monotonic()
+
+        for epoch in range(epochs_max):
+            model.train()
+            for x, y, _ in fit_loader:
+                progress(None, 0)
+                opt.zero_grad(set_to_none=True)
+                x, y = x.to(device), y.to(device)
+                if use_amp:
+                    with torch.amp.autocast("cuda", enabled=True):
+                        loss = nn.functional.cross_entropy(model(x), y, label_smoothing=label_smoothing)
+                    scaler.scale(loss).backward()
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss = nn.functional.cross_entropy(model(x), y, label_smoothing=label_smoothing)
+                    loss.backward()
+                    opt.step()
+            scheduler.step()
+            epochs_ran = epoch + 1
+            if val_loader is not None:
+                val_loss = _eval_loss(model, val_loader, device, use_amp)
+                if val_loss < best_val_loss - 1e-6:
+                    best_val_loss = val_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    stale = 0
+                else:
+                    stale += 1
+            else:
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            sync(device)
+            remaining = (time.monotonic() - start) / (epoch + 1) * (epochs_max - epoch - 1)
+            progress(f"fold {fold_id} epoch {epoch + 1}/{epochs_max}", remaining)
+            if val_loader is not None and stale >= patience:
+                break
+
+        model.load_state_dict(best_state, strict=True)
+        train_seconds = float(time.monotonic() - start)
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
+            if device.type == "cuda" else 0.0
+        )
+        train_stats = {
+            "fold": int(fold_id),
+            "seed": int(seed),
+            "n_backbone_train_tracks": int(len(tr_fit)),
+            "n_backbone_val_tracks": int(len(tr_val)),
+            "epochs_ran": int(epochs_ran),
+            "best_val_loss": None if not np.isfinite(best_val_loss) else float(best_val_loss),
+            "train_seconds": train_seconds,
+            "seconds_per_epoch": float(train_seconds / max(1, epochs_ran)),
+            "peak_vram_mb": peak_vram_mb,
+        }
+        tmp = path.with_suffix(".tmp")
+        torch.save({"meta": meta, "state_dict": best_state, "train_stats": train_stats}, tmp)
+        os.replace(tmp, path)
+
+    return model.to(device).eval(), file_hash(path), path, train_stats
+
+
+def validate_fold_cache_file(
+    path: Path,
+    expected_key: str,
+    expected_fold: int,
+    expected_row_order_sha: str,
+    n_rows: int,
+):
+    """Load and strictly verify fold cache identity (key, fold, row order, shape, finiteness)."""
+    with np.load(path, allow_pickle=False) as data:
+        if "key" not in data or "fold" not in data or "row_order_sha" not in data or "logits" not in data:
+            raise ValueError(f"Missing fold identity fields in cache {path}")
+        if str(data["key"]) != str(expected_key):
+            raise ValueError(f"Cache key mismatch in {path}")
+        if int(data["fold"]) != int(expected_fold):
+            raise ValueError(f"Cache fold mismatch in {path}: {int(data['fold'])} != {int(expected_fold)}")
+        if str(data["row_order_sha"]) != str(expected_row_order_sha):
+            raise ValueError(f"Cache row_order_sha mismatch in {path}")
+        logits = np.asarray(data["logits"], dtype=np.float32)
+        q = np.asarray(data["q"], dtype=np.float64) if "q" in data else np.zeros((n_rows, 3), dtype=np.float64)
+    if logits.shape != (int(n_rows), 43) or not np.all(np.isfinite(logits)):
+        raise ValueError(f"Invalid cached logits shape/values in {path}: {logits.shape}")
+    return logits, q
+
+
+@torch.inference_mode()
+def cached_fold_frames(
+    root: Path,
+    table,
+    model,
+    device: torch.device,
+    cfg: dict,
+    folder: Path,
+    identity: dict,
+    fold_id: int,
+    frame: int,
+    mode: str,
+    check_time,
+    with_quality: bool = False,
+):
+    """Cache logits per (frame, corruption) bound strictly to fold, checkpoint, config, data, and row order."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    row_order_sha = digest(table[["track_id", "frame0", "frame15"]].to_dict("records"))
+    key = digest([identity, int(fold_id), row_order_sha, int(frame), str(mode), bool(with_quality)])
+    path = folder / f"f{int(fold_id)}_frame{int(frame)}_{mode}_{key[:16]}.npz"
+    if path.exists():
+        return validate_fold_cache_file(path, key, int(fold_id), row_order_sha, len(table))
+
+    roi_areas = table.log_roi_area.to_numpy() if (with_quality and int(frame) == 0) else None
+    ds = Frames(
+        root,
+        table[f"frame{int(frame)}"],
+        table.class_id,
+        str(mode),
+        cfg,
+        with_quality=bool(with_quality and int(frame) == 0),
+        log_roi_areas=roi_areas,
+    )
+    logits, q = [], []
+    for x, _, features in DataLoader(ds, batch_size=64, shuffle=False):
+        check_time()
+        logits.append(model(x.to(device)).cpu().numpy())
+        if with_quality and int(frame) == 0:
+            q.append(features.numpy())
+    logits_arr = np.concatenate(logits).astype(np.float32)
+    q_arr = np.concatenate(q).astype(np.float64) if q else np.zeros((len(table), 3), dtype=np.float64)
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez(
+        tmp,
+        key=key,
+        fold=np.int64(int(fold_id)),
+        row_order_sha=row_order_sha,
+        logits=logits_arr,
+        q=q_arr,
+    )
+    os.replace(tmp, path)
+    return logits_arr, q_arr

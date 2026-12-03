@@ -38,6 +38,10 @@ class Rule:
     fusion_tau: float = 2.0
     router: str = ""
     use_budget_cutoff: bool = False
+    use_tie_key: bool = False
+
+    def base_router(self):
+        return self.router or self.name
 
     def base_router(self):
         return self.router or self.name
@@ -49,7 +53,9 @@ class Rule:
         base = self.base_router()
         if self.family in ("fixed", "defer1") or base in (
             "frame0", "frame15", "always_both", "confidence", "entropy",
-            "margin", "ridge_basic", "g0_roi", "mlp_u", "random_defer",
+            "margin", "max_logit_norm", "g0", "g1_roi", "ridge_roi_only",
+            "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h",
+            "ridge_basic", "g0_roi", "mlp_u", "random_defer",
         ):
             return False
         if base == "always_acquire":
@@ -78,8 +84,21 @@ class Rule:
             return bool(chosen and (score != self.cutoff or track <= self.tie_id))
         raise ValueError(f"Unknown buy policy: {self.name}")
 
-    def defer(self, x, q, log_roi_area, track, routers, bought, condition=""):
+    def defer(
+        self,
+        x,
+        q,
+        log_roi_area,
+        track,
+        routers,
+        bought,
+        condition="",
+        tie_key=None,
+        log_crop_area=0.0,
+        logits0=None,
+    ):
         base = self.base_router()
+        key = str(tie_key) if (self.use_tie_key and tie_key is not None) else str(track)
         if base == "frame0":
             return False
         if base in ("frame15", "always_both"):
@@ -92,35 +111,59 @@ class Rule:
             t = torch.tensor([confidence], dtype=torch.float64)
             args = ({"confidence": t}, torch.zeros_like(t), torch.ones_like(t))
             chosen = STRATEGIES["single_threshold_strategy"](*args, threshold=-self.cutoff).item()
-            return bool(chosen and (score != self.cutoff or track <= self.tie_id))
+            return bool(chosen and (score != self.cutoff or key <= self.tie_id))
         if base == "entropy":
             if not self.enabled:
                 return False
             score = float(x[0, 2])
-            return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
+            return bool(score > self.cutoff or (score == self.cutoff and key <= self.tie_id))
         if base == "margin":
             if not self.enabled:
                 return False
             score = -float(x[0, 1])
-            return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
+            return bool(score > self.cutoff or (score == self.cutoff and key <= self.tie_id))
+        if base == "max_logit_norm":
+            if not self.enabled:
+                return False
+            from .routers import max_logit_norm_score
+            score = float(max_logit_norm_score(logits0)[0])
+            return bool(score > self.cutoff or (score == self.cutoff and key <= self.tie_id))
         r_obj = resolve_routers(routers, self.fusion_mode)
         if base == "mlp_u":
             if not self.enabled:
                 return False
             score = float(r_obj.mlp_u.predict(x)[0])
-            return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
+            return bool(score > self.cutoff or (score == self.cutoff and key <= self.tie_id))
         if base == "random_defer":
             if not self.enabled:
                 return False
             score = hash_score(self.seed, condition, track, self.tag)
-            return bool(score > self.cutoff or (score == self.cutoff and track <= self.tie_id))
+            return bool(score > self.cutoff or (score == self.cutoff and key <= self.tie_id))
+        if base in ("g0", "g1_roi", "ridge_roi_only", "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h"):
+            if hasattr(r_obj, "score_single"):
+                val = float(r_obj.score_single(
+                    base, x, log_roi_area=log_roi_area, log_crop_area=log_crop_area, logits0=logits0
+                ))
+            elif base == "g0":
+                val = float(r_obj.g0.predict(x)[0])
+            elif base == "g1_roi":
+                features = np.column_stack((x, np.array([[float(log_roi_area)]], dtype=np.float64)))
+                val = float(r_obj.g1_roi.predict(features)[0])
+            else:
+                raise ValueError(f"Router {base} requires ProposalRouterBundle")
+            if self.use_budget_cutoff:
+                if not self.enabled:
+                    return False
+                return bool(val > self.cutoff or (val == self.cutoff and key <= self.tie_id))
+            thr = r_obj.defer_cost if self.defer_cutoff is None else self.defer_cutoff
+            return bool(val > thr)
         if base == "g0_roi":
             features = np.column_stack((x, np.array([[float(log_roi_area)]], dtype=np.float64)))
             val = float(r_obj.g1_roi.predict(features)[0])
             if self.use_budget_cutoff:
                 if not self.enabled:
                     return False
-                return bool(val > self.cutoff or (val == self.cutoff and track <= self.tie_id))
+                return bool(val > self.cutoff or (val == self.cutoff and key <= self.tie_id))
             thr = r_obj.defer_cost if self.defer_cutoff is None else self.defer_cutoff
             return bool(val > thr)
         if base == "ridge_basic" or self.family == "acquire2":
@@ -131,7 +174,7 @@ class Rule:
             if self.use_budget_cutoff and base == "ridge_basic":
                 if not self.enabled:
                     return False
-                return bool(val > self.cutoff or (val == self.cutoff and track <= self.tie_id))
+                return bool(val > self.cutoff or (val == self.cutoff and key <= self.tie_id))
             thr = r_obj.defer_cost if self.defer_cutoff is None else self.defer_cutoff
             return bool(val > thr)
         raise ValueError(f"Unknown defer policy: {self.name}")
@@ -139,10 +182,12 @@ class Rule:
 
 def budget_rule(name, scores, ids, k, center=0.0, floor=-np.inf, family="acquire2",
                 defer_cutoff=None, seed=0, tag="", fusion_mode="mean",
-                fusion_tau=2.0, router="", use_budget_cutoff=False):
-    # A track can occur under several corruptions. Keep equal (score, track)
+                fusion_tau=2.0, router="", use_budget_cutoff=False, tie_keys=None):
+    # A track can occur under several corruptions. Keep equal (score, key)
     # blocks together, so deploying the scalar rule cannot overspend on dev_cal.
-    order = sorted(zip(scores, ids), key=lambda a: (-a[0], a[1]))
+    keys = [str(tk) for tk in tie_keys] if tie_keys is not None else [str(i) for i in ids]
+    use_tie_key = tie_keys is not None
+    order = sorted(zip(scores, keys), key=lambda a: (-a[0], a[1]))
     count = min(k, sum(score > floor for score, _ in order))
     while 0 < count < len(order) and order[count - 1] == order[count]:
         count -= 1
@@ -150,14 +195,14 @@ def budget_rule(name, scores, ids, k, center=0.0, floor=-np.inf, family="acquire
         return Rule(
             name=name, family=family, enabled=False, defer_cutoff=defer_cutoff,
             seed=seed, tag=tag, fusion_mode=fusion_mode, fusion_tau=float(fusion_tau),
-            router=router, use_budget_cutoff=use_budget_cutoff,
+            router=router, use_budget_cutoff=use_budget_cutoff, use_tie_key=use_tie_key,
         )
     cutoff, tie = order[count - 1]
     return Rule(
         name=name, family=family, cutoff=float(cutoff), tie_id=str(tie),
         center=float(center), enabled=True, defer_cutoff=defer_cutoff,
         seed=seed, tag=tag, fusion_mode=fusion_mode, fusion_tau=float(fusion_tau),
-        router=router, use_budget_cutoff=use_budget_cutoff,
+        router=router, use_budget_cutoff=use_budget_cutoff, use_tie_key=use_tie_key,
     )
 
 
@@ -169,12 +214,14 @@ def offline_outcomes(rule, df, routers, seed=0):
     """Vectorized offline simulation matching Rule.buy() and Rule.defer() on df."""
     base = rule.base_router()
     r_obj = resolve_routers(routers, rule.fusion_mode)
-    ids = df.track_id.to_numpy()
+    ids = df["tie_break_key"].astype(str).to_numpy() if (rule.use_tie_key and "tie_break_key" in df.columns) else df.track_id.to_numpy()
     conf = df.max_prob.to_numpy()
     n = len(df)
     if rule.family in ("fixed", "defer1") or base in (
         "frame0", "frame15", "always_both", "confidence", "entropy",
-        "margin", "ridge_basic", "g0_roi", "mlp_u", "random_defer",
+        "margin", "max_logit_norm", "g0", "g1_roi", "ridge_roi_only",
+        "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h",
+        "ridge_basic", "g0_roi", "mlp_u", "random_defer",
     ):
         buy = np.zeros(n, dtype=bool)
     elif base == "always_acquire":
@@ -208,6 +255,20 @@ def offline_outcomes(rule, df, routers, seed=0):
         defer = selected(rule, df.norm_entropy.to_numpy(), ids)
     elif base == "margin":
         defer = selected(rule, -df.margin.to_numpy(), ids)
+    elif base == "max_logit_norm":
+        s_col = "score_max_logit_norm" if "score_max_logit_norm" in df.columns else "max_logit_norm"
+        defer = selected(rule, df[s_col].to_numpy(), ids)
+    elif base in ("g0", "g1_roi", "ridge_roi_only", "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h"):
+        s_col = f"score_{base}"
+        if s_col in df.columns:
+            scores = df[s_col].to_numpy()
+        elif base == "g0":
+            scores = df[g0_col].to_numpy()
+        elif base == "g1_roi":
+            scores = df[g1_roi_col].to_numpy()
+        else:
+            raise KeyError(f"Missing column {s_col} for offline_outcomes")
+        defer = selected(rule, scores, ids) if rule.use_budget_cutoff else (scores > thr)
     elif base == "mlp_u":
         defer = selected(rule, df[mlp_col].to_numpy(), ids)
     elif base == "random_defer":
@@ -767,3 +828,44 @@ def rq1_sensitivity(dev_cal, eval_df, cfg, routers, costs_ms, seed):
                     "mean_utility": float(utility.mean()),
                 })
     return pd.DataFrame(rows)
+
+
+def build_proposal_online_rules(
+    dev_cal_clean: pd.DataFrame,
+    cfg: dict,
+    router_keys=("confidence", "margin", "g0", "g1_roi"),
+) -> list[Rule]:
+    """Calibrate immutable 10% threshold rules on clean dev_cal using anonymous tie_break_key."""
+    from .fixed_budget import budget_k, proposal_router_scores
+
+    if "condition" in dev_cal_clean.columns:
+        conds = set(dev_cal_clean["condition"].astype(str))
+        if not conds.issubset({"clean_clean"}):
+            raise ValueError(f"Proposal calibration must use clean_clean only, got {sorted(conds)}")
+
+    p_cfg = cfg.get("proposal", cfg)
+    defer_budget = float(p_cfg.get("defer_budget", cfg.get("defer_budget", 0.10)))
+    k_def = budget_k(len(dev_cal_clean), defer_budget)
+    ids = dev_cal_clean["track_id"].to_numpy()
+    tie_keys = dev_cal_clean["tie_break_key"].to_numpy() if "tie_break_key" in dev_cal_clean.columns else None
+    scores = proposal_router_scores(dev_cal_clean, router_keys=router_keys)
+
+    rules = [
+        Rule("frame0", family="fixed", router="frame0", fusion_mode="mean", fusion_tau=1.0),
+        Rule("frame15", family="fixed", router="frame15", fusion_mode="mean", fusion_tau=1.0),
+        Rule("always_both__mean", family="fixed", router="always_both", fusion_mode="mean", fusion_tau=1.0),
+    ]
+    for r_key in router_keys:
+        rules.append(budget_rule(
+            f"{r_key}__mean",
+            scores[r_key],
+            ids,
+            k_def,
+            family="defer1",
+            router=r_key,
+            fusion_mode="mean",
+            fusion_tau=1.0,
+            use_budget_cutoff=True,
+            tie_keys=tie_keys,
+        ))
+    return rules

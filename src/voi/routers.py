@@ -13,6 +13,34 @@ from .fusion import fuse_logits_np
 CHEAP = ["max_prob", "margin", "norm_entropy"]
 PAID = ["log_roi_area", "laplacian_var", "local_contrast"]
 ROI_ONLY = ["log_roi_area"]
+CROP_ONLY = ["log_crop_area"]
+
+PROPOSAL_ROUTER_SPECS = {
+    "confidence": {"label": "Confidence", "kind": "heuristic", "features": ["max_prob"]},
+    "margin": {"label": "Margin", "kind": "heuristic", "features": ["margin"]},
+    "max_logit_norm": {"label": "Max-logit chuẩn hóa", "kind": "heuristic", "features": ["max_logit_norm"]},
+    "g0": {"label": "Ridge xác suất (g0)", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy"]},
+    "g1_roi": {"label": "Ridge + ROI (g1_roi)", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy", "log_roi_area"]},
+    "ridge_roi_only": {"label": "Ridge chỉ ROI", "kind": "ridge", "features": ["log_roi_area"]},
+    "ridge_crop": {"label": "Ridge + crop", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy", "log_crop_area"]},
+    "ridge_no_p": {"label": "Ridge bỏ P (M/H)", "kind": "ridge", "features": ["margin", "norm_entropy"]},
+    "ridge_no_m": {"label": "Ridge bỏ M (P/H)", "kind": "ridge", "features": ["max_prob", "norm_entropy"]},
+    "ridge_no_h": {"label": "Ridge bỏ H (P/M)", "kind": "ridge", "features": ["max_prob", "margin"]},
+}
+PROPOSAL_LEARNED_ROUTERS = (
+    "g0", "g1_roi", "ridge_roi_only", "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h",
+)
+PROPOSAL_ALL_ROUTERS = ("confidence", "margin", "max_logit_norm", *PROPOSAL_LEARNED_ROUTERS)
+PROPOSAL_DISPLAY_LABELS = {
+    "random_expected": "Random (kỳ vọng)",
+    **{k: v["label"] for k, v in PROPOSAL_ROUTER_SPECS.items()},
+    "oracle": "Oracle",
+    "oracle_shared": "Oracle chung",
+    "oracle_separate": "Oracle riêng",
+    "frame0": "F0 only",
+    "frame15": "F15 only",
+    "always_both": "Always Both",
+}
 
 
 def resolve_routers(routers, fusion_mode="mean"):
@@ -404,3 +432,262 @@ def select_hyperparams(dev_fit, dev_cal, cfg, seed, costs_ms):
                 best = key
                 best_routers = routers
     return best_routers, records
+
+
+def max_logit_norm_score(logits0) -> np.ndarray:
+    """Compute -max(z0) / max(||z0||_2, 1e-12) directly from Frame-0 logits."""
+    z = np.atleast_2d(np.asarray(logits0, dtype=np.float64))
+    norms = np.maximum(np.linalg.norm(z, axis=1), 1e-12)
+    return -np.max(z, axis=1) / norms
+
+
+def extract_frame0_features(logits0, log_roi_area=None, log_crop_area=None) -> pd.DataFrame:
+    """Pure Frame-0 feature extractor (strictly isolated from labels and Frame-15)."""
+    z0 = np.atleast_2d(np.asarray(logits0, dtype=np.float64))
+    ch = cheap(z0)
+    data = {
+        "max_prob": ch[:, 0],
+        "margin": ch[:, 1],
+        "norm_entropy": ch[:, 2],
+        "max_logit_norm": max_logit_norm_score(z0),
+    }
+    if log_roi_area is not None:
+        data["log_roi_area"] = np.asarray(log_roi_area, dtype=np.float64)
+    if log_crop_area is not None:
+        data["log_crop_area"] = np.asarray(log_crop_area, dtype=np.float64)
+    return pd.DataFrame(data)
+
+
+def compute_fusion_targets(logits0, logits15, class_ids, fusion_mode="mean", tau=1.0) -> pd.DataFrame:
+    """Compute F0/F15/fusion predictions and gain target g = 1[fusion correct] - 1[F0 correct]."""
+    z0 = np.atleast_2d(np.asarray(logits0, dtype=np.float32))
+    z15 = np.atleast_2d(np.asarray(logits15, dtype=np.float32))
+    y = np.asarray(class_ids, dtype=np.int64)
+    zf = fuse_logits_np(z0, z15, mode=fusion_mode, tau=float(tau))
+    p0 = z0.argmax(axis=1).astype(np.int64)
+    p15 = z15.argmax(axis=1).astype(np.int64)
+    pf = zf.argmax(axis=1).astype(np.int64)
+    p0_ok = (p0 == y).astype(np.int64)
+    p15_ok = (p15 == y).astype(np.int64)
+    pf_ok = (pf == y).astype(np.int64)
+    return pd.DataFrame({
+        "p0": p0,
+        "p15": p15,
+        "pf": pf,
+        "p0_correct": p0_ok,
+        "p15_correct": p15_ok,
+        "pf_correct": pf_ok,
+        "gain": (pf_ok - p0_ok).astype(np.int64),
+    })
+
+
+@dataclass
+class ProposalRouterBundle:
+    """Collection of all 7 learned Frame-0 Ridge routers + 3 heuristic scorers."""
+
+    predictors: dict[str, FastLinear]
+    selected_alphas: dict[str, float]
+    fold: int
+    seed: int
+    fusion_mode: str = "mean"
+    alpha_tie_rule: str = "smallest_alpha"
+
+    @property
+    def g0(self):
+        return self.predictors.get("g0")
+
+    @property
+    def g1_roi(self):
+        return self.predictors.get("g1_roi")
+
+    @property
+    def g1(self):
+        return None
+
+    @property
+    def mlp_u(self):
+        return None
+
+    @property
+    def gate(self):
+        return None
+
+    @property
+    def defer_cost(self) -> float:
+        return 0.0
+
+    @property
+    def lam(self) -> float:
+        return 0.0
+
+    def score_frame0(self, feat_df: pd.DataFrame) -> dict[str, np.ndarray]:
+        """Compute priority scores (higher = higher priority to defer) strictly from Frame-0 features."""
+        scores = {
+            "confidence": -feat_df["max_prob"].to_numpy(dtype=np.float64),
+            "margin": -feat_df["margin"].to_numpy(dtype=np.float64),
+            "max_logit_norm": feat_df["max_logit_norm"].to_numpy(dtype=np.float64),
+        }
+        for key in PROPOSAL_LEARNED_ROUTERS:
+            if key not in self.predictors:
+                continue
+            cols = PROPOSAL_ROUTER_SPECS[key]["features"]
+            scores[key] = self.predictors[key].predict(feat_df[cols].to_numpy(dtype=np.float64))
+        return scores
+
+    def score_single(
+        self,
+        router_key: str,
+        x_cheap,
+        log_roi_area: float = 0.0,
+        log_crop_area: float = 0.0,
+        logits0=None,
+    ) -> float:
+        """Score a single track using identical features to offline batch evaluation."""
+        x_arr = np.atleast_2d(np.asarray(x_cheap, dtype=np.float64))
+        p_val, m_val, h_val = float(x_arr[0, 0]), float(x_arr[0, 1]), float(x_arr[0, 2])
+        if router_key == "confidence":
+            return -p_val
+        if router_key == "margin":
+            return -m_val
+        if router_key == "entropy":
+            return h_val
+        if router_key == "max_logit_norm":
+            if logits0 is None:
+                raise ValueError("max_logit_norm requires logits0 for single-track scoring")
+            return float(max_logit_norm_score(logits0)[0])
+        canon = {"ridge_basic": "g0", "g0_roi": "g1_roi"}.get(router_key, router_key)
+        if canon not in self.predictors:
+            raise ValueError(f"Unknown or uncalibrated proposal router: {router_key}")
+        feat_map = {
+            "max_prob": p_val,
+            "margin": m_val,
+            "norm_entropy": h_val,
+            "log_roi_area": float(log_roi_area),
+            "log_crop_area": float(log_crop_area),
+        }
+        cols = PROPOSAL_ROUTER_SPECS[canon]["features"]
+        vec = np.array([[feat_map[c] for c in cols]], dtype=np.float64)
+        return float(self.predictors[canon].predict(vec)[0])
+
+    def to_dict(self) -> dict:
+        return {
+            "fold": int(self.fold),
+            "seed": int(self.seed),
+            "fusion_mode": str(self.fusion_mode),
+            "alpha_tie_rule": str(self.alpha_tie_rule),
+            "selected_alphas": {k: float(v) for k, v in self.selected_alphas.items()},
+            "predictors": {
+                k: {
+                    "weights": pred.weights.tolist(),
+                    "bias": float(pred.bias),
+                }
+                for k, pred in self.predictors.items()
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ProposalRouterBundle":
+        preds = {
+            k: FastLinear(weights=v["weights"], bias=v["bias"])
+            for k, v in data["predictors"].items()
+        }
+        return cls(
+            predictors=preds,
+            selected_alphas={k: float(v) for k, v in data["selected_alphas"].items()},
+            fold=int(data["fold"]),
+            seed=int(data["seed"]),
+            fusion_mode=str(data.get("fusion_mode", "mean")),
+            alpha_tie_rule=str(data.get("alpha_tie_rule", "smallest_alpha")),
+        )
+
+
+def fit_proposal_routers(
+    dev_fit_clean: pd.DataFrame,
+    dev_cal_clean: pd.DataFrame,
+    cfg: dict,
+    fold: int,
+    seed: int,
+) -> tuple[ProposalRouterBundle, list[dict]]:
+    """Fit all 7 Ridge router variants on clean dev_fit and select alpha on clean dev_cal."""
+    from .fixed_budget import budget_k, select_topk_mask
+
+    if "condition" in dev_fit_clean.columns:
+        conds_fit = set(dev_fit_clean["condition"].astype(str))
+        if not conds_fit.issubset({"clean_clean"}):
+            raise ValueError(f"Proposal router fit must use clean_clean only, got {sorted(conds_fit)}")
+    if "condition" in dev_cal_clean.columns:
+        conds_cal = set(dev_cal_clean["condition"].astype(str))
+        if not conds_cal.issubset({"clean_clean"}):
+            raise ValueError(f"Proposal router calibration must use clean_clean only, got {sorted(conds_cal)}")
+
+    if not set(dev_fit_clean["track_id"].astype(str)).isdisjoint(set(dev_cal_clean["track_id"].astype(str))):
+        raise ValueError("dev_fit_clean and dev_cal_clean must be track-disjoint")
+
+    p_cfg = cfg.get("proposal", cfg)
+    alphas = sorted(float(v) for v in (p_cfg.get("alpha_grid") or cfg.get("alpha_grid") or [0.1, 1.0, 10.0, 100.0]))
+    defer_budget = float(p_cfg.get("defer_budget", cfg.get("defer_budget", 0.10)))
+    fusion_mode = str(p_cfg.get("primary_fusion", "mean"))
+    tie_rule = str(p_cfg.get("alpha_tie_rule", "smallest_alpha"))
+
+    y_fit = dev_fit_clean["gain"].to_numpy(dtype=np.float64)
+    y_cal = dev_cal_clean["class_id"].to_numpy(dtype=np.int64)
+    p0_cal = dev_cal_clean["p0"].to_numpy(dtype=np.int64)
+    pf_cal = dev_cal_clean["pf"].to_numpy(dtype=np.int64)
+    ids_cal = dev_cal_clean["track_id"].to_numpy()
+    tie_cal = dev_cal_clean["tie_break_key"].to_numpy() if "tie_break_key" in dev_cal_clean.columns else None
+    k_cal = budget_k(len(dev_cal_clean), defer_budget)
+
+    predictors: dict[str, FastLinear] = {}
+    selected_alphas: dict[str, float] = {}
+    records: list[dict] = []
+
+    for r_key in PROPOSAL_LEARNED_ROUTERS:
+        cols = PROPOSAL_ROUTER_SPECS[r_key]["features"]
+        x_fit = dev_fit_clean[cols].to_numpy(dtype=np.float64)
+        x_cal = dev_cal_clean[cols].to_numpy(dtype=np.float64)
+
+        best_key = None
+        best_pred = None
+        best_alpha = alphas[0]
+
+        for alpha in alphas:
+            pred_model = ridge(alpha).fit(x_fit, y_fit)
+            scores_cal = pred_model.predict(x_cal)
+            mask = select_topk_mask(scores_cal, ids_cal, k_cal, tie_keys=tie_cal)
+            pred_cls = np.where(mask, pf_cal, p0_cal)
+            cal_acc = float(np.mean(pred_cls == y_cal)) if len(y_cal) else 0.0
+            records.append({
+                "fold": int(fold),
+                "seed": int(seed),
+                "router": r_key,
+                "label": PROPOSAL_ROUTER_SPECS[r_key]["label"],
+                "features": ",".join(cols),
+                "alpha": float(alpha),
+                "cal_accuracy": cal_acc,
+                "cal_defers": int(mask.sum()),
+                "cal_k": int(k_cal),
+                "cal_n": int(len(y_cal)),
+                "tie_rule": tie_rule,
+                "selected": False,
+            })
+            cand_key = (-round(cal_acc, 12), float(alpha))
+            if best_key is None or cand_key < best_key:
+                best_key = cand_key
+                best_pred = pred_model
+                best_alpha = float(alpha)
+
+        predictors[r_key] = best_pred
+        selected_alphas[r_key] = float(best_alpha)
+        for rec in records:
+            if rec["router"] == r_key and rec["alpha"] == float(best_alpha):
+                rec["selected"] = True
+
+    bundle = ProposalRouterBundle(
+        predictors=predictors,
+        selected_alphas=selected_alphas,
+        fold=int(fold),
+        seed=int(seed),
+        fusion_mode=fusion_mode,
+        alpha_tie_rule=tie_rule,
+    )
+    return bundle, records

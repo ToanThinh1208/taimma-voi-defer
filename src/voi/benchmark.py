@@ -19,6 +19,8 @@ class TrackPaths:
     frame15: str
     log_roi_area: float
     condition: str = ""
+    tie_break_key: str = ""
+    log_crop_area: float = 0.0
 
 
 class Online:
@@ -49,6 +51,7 @@ class Online:
                 "defer": True,
                 "n_quality": 0,
                 "n_read15": 1,
+                "n_cnn_passes": 1,
                 "latency_ms": (perf_counter_ns() - start) / 1e6,
             }
 
@@ -67,8 +70,13 @@ class Online:
             q = quality(img, row.log_roi_area, self.window)
             n_quality += 1
         if forced is None:
-            defer = rule.defer(x, q, row.log_roi_area, row.track_id, routers, buy,
-                               getattr(row, "condition", ""))
+            defer = rule.defer(
+                x, q, row.log_roi_area, row.track_id, routers, buy,
+                getattr(row, "condition", ""),
+                tie_key=getattr(row, "tie_break_key", None) or None,
+                log_crop_area=getattr(row, "log_crop_area", 0.0),
+                logits0=logits,
+            )
         else:
             if router_probe is not None:
                 feat = np.column_stack((x, q[None, :])) if buy else x
@@ -88,6 +96,7 @@ class Online:
             "defer": bool(defer),
             "n_quality": n_quality,
             "n_read15": n_read15,
+            "n_cnn_passes": 1 + n_read15,
             "latency_ms": (perf_counter_ns() - start) / 1e6,
         }
 
@@ -204,22 +213,43 @@ def evaluate(online, offline, modes, rules, routers, cfg, seed, check_time):
         r = records[i]
         for j in rng.permutation(len(rules)):
             rule = rules[j]
-            paths = TrackPaths(r.track_id, r.frame0, r.frame15, r.log_roi_area, r.condition)
+            paths = TrackPaths(
+                r.track_id,
+                r.frame0,
+                r.frame15,
+                r.log_roi_area,
+                r.condition,
+                tie_break_key=str(getattr(r, "tie_break_key", "")),
+                log_crop_area=float(getattr(r, "log_crop_area", 0.0)),
+            )
             result = online.track(paths, modes[r.condition], rule, routers)
             buy_arr, defer_arr, pred_arr = replay_cache[rule.name]
             buy = bool(buy_arr[i])
             defer = bool(defer_arr[i])
             prediction = int(pred_arr[i])
-            if (result["acquire"], result["defer"], result["prediction"], result["n_quality"],
-                result["n_read15"]) != (buy, defer, prediction, int(buy), int(defer)):
+            expected_read15 = int(defer)
+            expected_cnn = 1 if rule.uses_frame15_only() else (1 + int(defer))
+            if (
+                result["acquire"],
+                result["defer"],
+                result["prediction"],
+                result["n_quality"],
+                result["n_read15"],
+                result.get("n_cnn_passes", expected_cnn),
+            ) != (buy, defer, prediction, int(buy), expected_read15, expected_cnn):
                 raise RuntimeError(f"Online/cache mismatch: {seed}/{r.condition}/{r.track_id}/{rule.name}")
-            g0_correct = bool(r.pf == r.class_id) if bool(r.d0) else bool(r.p0 == r.class_id)
+            r_d0 = bool(getattr(r, "d0", False))
+            r_d1 = bool(getattr(r, "d1", False))
+            r_g0 = float(getattr(r, "g0", getattr(r, "score_g0", np.nan)))
+            r_g1 = float(getattr(r, "g1", np.nan))
+            r_v = float(getattr(r, "v", np.nan))
+            g0_correct = bool(r.pf == r.class_id) if r_d0 else bool(r.p0 == r.class_id)
             correct = bool(prediction == r.class_id)
-            added_defer = bool((not r.d0) and defer)
-            cancelled_defer = bool(r.d0 and (not defer))
+            added_defer = bool((not r_d0) and defer)
+            cancelled_defer = bool(r_d0 and (not defer))
             fixed_error = bool((not g0_correct) and correct)
             introduced_error = bool(g0_correct and (not correct))
-            logs.append(dict(
+            row_dict = dict(
                 seed=seed,
                 condition=r.condition,
                 track_id=r.track_id,
@@ -231,12 +261,12 @@ def evaluate(online, offline, modes, rules, routers, cfg, seed, check_time):
                 fusion_tau=float(rule.fusion_tau),
                 max_prob=r.max_prob,
                 norm_entropy=r.norm_entropy,
-                g0=r.g0,
-                g1=r.g1,
-                d0=bool(r.d0),
-                d1=bool(r.d1),
-                v=r.v,
-                changed=bool(defer != r.d0),
+                g0=r_g0,
+                g1=r_g1,
+                d0=r_d0,
+                d1=r_d1,
+                v=r_v,
+                changed=bool(defer != r_d0),
                 added_defer=added_defer,
                 cancelled_defer=cancelled_defer,
                 fixed_error=fixed_error,
@@ -245,7 +275,10 @@ def evaluate(online, offline, modes, rules, routers, cfg, seed, check_time):
                 correct=correct,
                 replay_prediction=prediction,
                 **result,
-            ))
+            )
+            if hasattr(r, "fold"):
+                row_dict["fold"] = int(r.fold)
+            logs.append(row_dict)
     peak_vram_mb = (
         float(torch.cuda.max_memory_allocated(online.device) / (1024 * 1024))
         if online.device.type == "cuda" else 0.0
