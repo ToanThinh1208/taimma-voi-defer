@@ -1656,8 +1656,8 @@ def run_posthoc_rq1_analysis(
 
     k_by_fold = [int(v) for v in fc_folds["k"].tolist()]
     n_tracks_by_fold = [int(v) for v in fc_folds["n_tracks"].tolist()]
-    roi_minus_margin_val = fc_pooled["roi_minus_margin_net_gain"]
-    roi_minus_g0_val = fc_pooled["roi_minus_g0_net_gain"]
+    roi_minus_margin_val = _clean_int_or_float(fc_pooled["roi_minus_margin_net_gain"])
+    roi_minus_g0_val = _clean_int_or_float(fc_pooled["roi_minus_g0_net_gain"])
 
     checks = {
         "k_by_fold": k_by_fold,
