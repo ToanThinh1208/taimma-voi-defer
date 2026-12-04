@@ -934,21 +934,24 @@ def _assign_grouped_inner_roles(
 
     # Guarantee at least one group in each role first (if >=4 groups), prioritizing backbone_train/val.
     role_counts = {r: 0 for r in INNER_ROLES}
-    role_class_counts = {r: {} for r in INNER_ROLES}
-    total_class_counts = non_test["class_id"].value_counts().to_dict()
+    role_strata_counts = {r: {} for r in INNER_ROLES}
+    has_lighting = "lighting_condition" in non_test.columns and non_test["lighting_condition"].nunique() > 1
+    total_strata_counts: dict[tuple[str, int], int] = {}
+    for p in range(n_total):
+        st = (str(non_test.iloc[p]["lighting_condition"]) if has_lighting else "all", int(non_test.iloc[p]["class_id"]))
+        total_strata_counts[st] = total_strata_counts.get(st, 0) + 1
     assigned_role: dict[str, str] = {}
 
-    # Sort remaining groups largest-first after seeding smallest/rare-class groups if needed.
+    # Sort largest groups first so big frame-clusters cannot skew small dev_fit/dev_cal quotas.
     ordered_keys = sorted(perm_keys, key=lambda k: -len(key_to_pos[k]))
     for idx_g, g_key in enumerate(ordered_keys):
         poss = key_to_pos[g_key]
         g_size = len(poss)
-        g_classes: dict[int, int] = {}
+        g_strata: dict[tuple[str, int], int] = {}
         for p in poss:
-            c = int(non_test.iloc[p]["class_id"])
-            g_classes[c] = g_classes.get(c, 0) + 1
+            st = (str(non_test.iloc[p]["lighting_condition"]) if has_lighting else "all", int(non_test.iloc[p]["class_id"]))
+            g_strata[st] = g_strata.get(st, 0) + 1
 
-        # Pick role minimizing missing-class coverage penalty + size deficit from target_counts.
         if idx_g < len(INNER_ROLES) and len(ordered_keys) >= len(INNER_ROLES):
             empty_roles = [r for r in INNER_ROLES if role_counts[r] == 0]
             cand_roles = empty_roles if empty_roles else list(INNER_ROLES)
@@ -958,28 +961,29 @@ def _assign_grouped_inner_roles(
         best_key = None
         best_r = cand_roles[0]
         for r_name in cand_roles:
-            # Prefer covering classes with 0 representation in backbone_train first, then others.
+            # Encourage class coverage only while role still has capacity below target_counts.
             zero_bonus = 0.0
-            for c_id in g_classes:
-                if role_class_counts[r_name].get(c_id, 0) == 0:
-                    zero_bonus -= 50.0 if r_name == "backbone_train" else (20.0 if r_name == "backbone_val" else 5.0)
+            if role_counts[r_name] < target_counts[r_name] + max(1.0, 0.25 * g_size):
+                for st in g_strata:
+                    if role_strata_counts[r_name].get(st, 0) == 0:
+                        zero_bonus -= 8.0 if r_name == "backbone_train" else (4.0 if r_name == "backbone_val" else 2.0)
             strata_pen = 0.0
-            for c_id, cnt in g_classes.items():
-                cur = role_class_counts[r_name].get(c_id, 0)
-                tgt = total_class_counts.get(c_id, 0) * target_fracs[r_name]
+            for st, cnt in g_strata.items():
+                cur = role_strata_counts[r_name].get(st, 0)
+                tgt = total_strata_counts.get(st, 0) * target_fracs[r_name]
                 strata_pen += ((cur + cnt) - tgt) ** 2 - (cur - tgt) ** 2
             size_pen = ((role_counts[r_name] + g_size) - target_counts[r_name]) ** 2 - (
                 role_counts[r_name] - target_counts[r_name]
             ) ** 2
-            score = (zero_bonus + strata_pen + 0.5 * size_pen, role_counts[r_name] / max(1.0, target_counts[r_name]))
+            score = (zero_bonus + strata_pen + 1.5 * size_pen, role_counts[r_name] / max(1.0, target_counts[r_name]))
             if best_key is None or score < best_key:
                 best_key = score
                 best_r = r_name
 
         assigned_role[g_key] = best_r
         role_counts[best_r] += g_size
-        for c_id, cnt in g_classes.items():
-            role_class_counts[best_r][c_id] = role_class_counts[best_r].get(c_id, 0) + cnt
+        for st, cnt in g_strata.items():
+            role_strata_counts[best_r][st] = role_strata_counts[best_r].get(st, 0) + cnt
 
     out_map: dict[int, str] = {}
     for g_key, poss in key_to_pos.items():

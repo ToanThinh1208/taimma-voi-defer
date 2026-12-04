@@ -566,8 +566,8 @@ def _scan_lisa_common(
             })
             continue
 
-        b0 = _clamp_bbox_to_image(f0["bbox"], w0, h0, min_roi_side_px=min_roi_side_px)
-        b15 = _clamp_bbox_to_image(f15["bbox"], w15, h15, min_roi_side_px=min_roi_side_px)
+        b0 = _clamp_bbox_to_image(f0["bbox"], w0, h0, min_side_px=min_roi_side_px)
+        b15 = _clamp_bbox_to_image(f15["bbox"], w15, h15, min_side_px=min_roi_side_px)
         if b0 is None or b15 is None:
             exclusions.append({
                 "track_id": tid,
@@ -728,7 +728,7 @@ def _draw_sign_patch(draw: ImageDraw.ImageDraw, cls_idx: int, box: tuple[int, in
 def create_synthetic_lisa_sign_dataset(
     dest_dir: Path,
     n_classes: int = 4,
-    tracks_per_class: int = 12,
+    tracks_per_class: int = 16,
     seed: int = 17,
 ) -> dict:
     """Create a synthetic full-frame LISA Traffic Sign dataset with allAnnotations.csv and edge cases."""
@@ -827,7 +827,7 @@ def _draw_light_patch(draw: ImageDraw.ImageDraw, cls_name: str, box: tuple[int, 
 
 def create_synthetic_lisa_light_dataset(
     dest_dir: Path,
-    tracks_per_clip_per_class: int = 3,
+    tracks_per_clip_per_class: int = 5,
     seed: int = 17,
 ) -> dict:
     """Create a synthetic full-frame LISA Traffic Light dataset with dayTrain + nightTrain clips."""

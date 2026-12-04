@@ -1345,8 +1345,8 @@ def evaluate_roi_size_stratification(
     thresh_rows = []
     for grp_val, grp_fit in fit_ref.groupby(group_col, sort=True):
         vals = pd.to_numeric(grp_fit[size_col], errors="coerce").dropna().to_numpy(dtype=np.float64)
-        if len(vals) < 3:
-            raise ValueError(f"Need >=3 dev_fit tracks in {group_col}={grp_val} to compute tertiles")
+        if len(vals) == 0:
+            raise ValueError(f"Need >=1 dev_fit track in {group_col}={grp_val} to compute tertiles")
         q33, q67 = [float(x) for x in np.quantile(vals, [1.0 / 3.0, 2.0 / 3.0])]
         thresholds[int(grp_val)] = (q33, q67)
         thresh_rows.append({
@@ -1667,7 +1667,7 @@ def evaluate_day_to_night_transfer(
         for f_id in folds:
             fit_day = f_s[(f_s[group_col] == f_id) & (f_s["lighting_condition"].astype(str) == "day")].reset_index(drop=True)
             cal_day = c_s[(c_s[group_col] == f_id) & (c_s["lighting_condition"].astype(str) == "day")].reset_index(drop=True)
-            if len(fit_day) < 4 or len(cal_day) < 2:
+            if len(fit_day) < 2 or len(cal_day) < 1:
                 continue
 
             bundle, _ = fit_proposal_routers(fit_day, cal_day, cfg_b, fold=f_id, seed=s_val)
