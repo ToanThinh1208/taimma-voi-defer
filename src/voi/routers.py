@@ -16,19 +16,60 @@ ROI_ONLY = ["log_roi_area"]
 CROP_ONLY = ["log_crop_area"]
 
 PROPOSAL_ROUTER_SPECS = {
-    "confidence": {"label": "Confidence", "kind": "heuristic", "features": ["max_prob"]},
-    "margin": {"label": "Margin", "kind": "heuristic", "features": ["margin"]},
-    "max_logit_norm": {"label": "Max-logit chuẩn hóa", "kind": "heuristic", "features": ["max_logit_norm"]},
-    "g0": {"label": "Ridge xác suất (g0)", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy"]},
-    "g1_roi": {"label": "Ridge + ROI (g1_roi)", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy", "log_roi_area"]},
-    "ridge_roi_only": {"label": "Ridge chỉ ROI", "kind": "ridge", "features": ["log_roi_area"]},
-    "ridge_crop": {"label": "Ridge + crop", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy", "log_crop_area"]},
-    "ridge_no_p": {"label": "Ridge bỏ P (M/H)", "kind": "ridge", "features": ["margin", "norm_entropy"]},
-    "ridge_no_m": {"label": "Ridge bỏ M (P/H)", "kind": "ridge", "features": ["max_prob", "norm_entropy"]},
-    "ridge_no_h": {"label": "Ridge bỏ H (P/M)", "kind": "ridge", "features": ["max_prob", "margin"]},
+    "confidence": {"label": "Confidence", "kind": "heuristic", "features": ["max_prob"], "role": "protocol"},
+    "margin": {"label": "Margin", "kind": "heuristic", "features": ["margin"], "role": "protocol"},
+    "max_logit_norm": {"label": "Max-logit chuẩn hóa", "kind": "heuristic", "features": ["max_logit_norm"], "role": "protocol"},
+    "g0": {"label": "Ridge xác suất (g0)", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy"], "role": "protocol"},
+    "g1_roi": {"label": "Ridge + ROI (g1_roi)", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy", "log_roi_area"], "role": "protocol"},
+    "ridge_roi_only": {"label": "Ridge chỉ ROI", "kind": "ridge", "features": ["log_roi_area"], "role": "protocol"},
+    "ridge_crop": {"label": "Ridge + crop", "kind": "ridge", "features": ["max_prob", "margin", "norm_entropy", "log_crop_area"], "role": "protocol"},
+    "g1_roi_interact": {
+        "label": "Ridge + ROI + ROI×Margin",
+        "kind": "ridge_interaction",
+        "features": ["max_prob", "margin", "norm_entropy", "log_roi_area"],
+        "interaction_pair": ("log_roi_area", "margin"),
+        "role": "exploratory_post_review",
+    },
+    "ridge_crop_interact": {
+        "label": "Ridge + crop + crop×Margin",
+        "kind": "ridge_interaction",
+        "features": ["max_prob", "margin", "norm_entropy", "log_crop_area"],
+        "interaction_pair": ("log_crop_area", "margin"),
+        "role": "exploratory_post_review",
+    },
+    "ridge_no_p": {"label": "Ridge bỏ P (M/H)", "kind": "ridge", "features": ["margin", "norm_entropy"], "role": "protocol"},
+    "ridge_no_m": {"label": "Ridge bỏ M (P/H)", "kind": "ridge", "features": ["max_prob", "norm_entropy"], "role": "protocol"},
+    "ridge_no_h": {"label": "Ridge bỏ H (P/M)", "kind": "ridge", "features": ["max_prob", "margin"], "role": "protocol"},
 }
 PROPOSAL_LEARNED_ROUTERS = (
-    "g0", "g1_roi", "ridge_roi_only", "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h",
+    "g0",
+    "g1_roi",
+    "ridge_roi_only",
+    "ridge_crop",
+    "g1_roi_interact",
+    "ridge_crop_interact",
+    "ridge_no_p",
+    "ridge_no_m",
+    "ridge_no_h",
+)
+PROPOSAL_CORE_ROUTERS = (
+    "confidence",
+    "margin",
+    "max_logit_norm",
+    "g0",
+    "g1_roi",
+    "ridge_roi_only",
+    "ridge_crop",
+    "ridge_no_p",
+    "ridge_no_m",
+    "ridge_no_h",
+)
+PROPOSAL_INTERACTION_ROUTERS = (
+    "g0",
+    "g1_roi",
+    "g1_roi_interact",
+    "ridge_crop",
+    "ridge_crop_interact",
 )
 PROPOSAL_ALL_ROUTERS = ("confidence", "margin", "max_logit_norm", *PROPOSAL_LEARNED_ROUTERS)
 PROPOSAL_DISPLAY_LABELS = {
@@ -104,28 +145,71 @@ def _interact_xq_features(xq):
     return np.hstack((x, q, inter))
 
 
+def _append_standardized_interaction(x, interaction: dict) -> np.ndarray:
+    """Append standardized pairwise interaction (z_a * z_b) using dev_fit statistics."""
+    arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    idx_a = int(interaction["idx_a"])
+    idx_b = int(interaction["idx_b"])
+    scale_a = float(interaction["scale_a"]) or 1.0
+    scale_b = float(interaction["scale_b"]) or 1.0
+    za = (arr[:, idx_a] - float(interaction["mean_a"])) / scale_a
+    zb = (arr[:, idx_b] - float(interaction["mean_b"])) / scale_b
+    return np.column_stack((arr, za * zb))
+
+
 class FastLinear:
     """Compiled StandardScaler + Ridge predictor using pure NumPy for batch-1 speed."""
 
-    def __init__(self, weights, bias, transform=None):
+    def __init__(self, weights, bias, transform=None, interaction: dict | None = None):
         self.weights = np.asarray(weights, dtype=np.float64)
         self.bias = float(bias)
         self.transform = transform
+        self.interaction = None if interaction is None else {
+            "idx_a": int(interaction["idx_a"]),
+            "idx_b": int(interaction["idx_b"]),
+            "mean_a": float(interaction["mean_a"]),
+            "scale_a": float(interaction["scale_a"]),
+            "mean_b": float(interaction["mean_b"]),
+            "scale_b": float(interaction["scale_b"]),
+        }
 
     @classmethod
-    def from_pipeline(cls, pipe, transform=None):
+    def from_pipeline(cls, pipe, transform=None, interaction: dict | None = None):
         scaler = pipe.named_steps["standardscaler"]
         reg = pipe.named_steps["ridge"]
         scale = np.where(scaler.scale_ == 0.0, 1.0, scaler.scale_)
         weights = np.asarray(reg.coef_, dtype=np.float64) / scale
         bias = float(reg.intercept_ - np.dot(scaler.mean_, weights))
-        return cls(weights=weights, bias=bias, transform=transform)
+        return cls(weights=weights, bias=bias, transform=transform, interaction=interaction)
 
     def predict(self, x):
         arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
         if self.transform is not None:
             arr = self.transform(arr)
+        if self.interaction is not None:
+            arr = _append_standardized_interaction(arr, self.interaction)
         return np.sum(arr * self.weights, axis=1) + self.bias
+
+
+def fit_ridge_with_interaction(x_fit, y_fit, alpha: float, idx_a: int, idx_b: int) -> FastLinear:
+    """Fit StandardScaler + Ridge with one pairwise interaction standardized solely on x_fit."""
+    arr = np.atleast_2d(np.asarray(x_fit, dtype=np.float64))
+    y_arr = np.asarray(y_fit, dtype=np.float64)
+    col_a = arr[:, int(idx_a)]
+    col_b = arr[:, int(idx_b)]
+    std_a = float(np.std(col_a))
+    std_b = float(np.std(col_b))
+    interaction = {
+        "idx_a": int(idx_a),
+        "idx_b": int(idx_b),
+        "mean_a": float(np.mean(col_a)),
+        "scale_a": 1.0 if std_a == 0.0 else std_a,
+        "mean_b": float(np.mean(col_b)),
+        "scale_b": 1.0 if std_b == 0.0 else std_b,
+    }
+    x_aug = _append_standardized_interaction(arr, interaction)
+    pipe = make_pipeline(StandardScaler(), Ridge(alpha=float(alpha))).fit(x_aug, y_arr)
+    return FastLinear.from_pipeline(pipe, interaction=interaction)
 
 
 class _RidgeBuilder:
@@ -580,6 +664,7 @@ class ProposalRouterBundle:
                 k: {
                     "weights": pred.weights.tolist(),
                     "bias": float(pred.bias),
+                    "interaction": pred.interaction,
                 }
                 for k, pred in self.predictors.items()
             },
@@ -588,7 +673,7 @@ class ProposalRouterBundle:
     @classmethod
     def from_dict(cls, data: dict) -> "ProposalRouterBundle":
         preds = {
-            k: FastLinear(weights=v["weights"], bias=v["bias"])
+            k: FastLinear(weights=v["weights"], bias=v["bias"], interaction=v.get("interaction"))
             for k, v in data["predictors"].items()
         }
         return cls(
@@ -608,7 +693,7 @@ def fit_proposal_routers(
     fold: int,
     seed: int,
 ) -> tuple[ProposalRouterBundle, list[dict]]:
-    """Fit all 7 Ridge router variants on clean dev_fit and select alpha on clean dev_cal."""
+    """Fit all learned Ridge router variants on clean dev_fit and select alpha on clean dev_cal."""
     from .fixed_budget import budget_k, select_topk_mask
 
     if "condition" in dev_fit_clean.columns:
@@ -642,16 +727,36 @@ def fit_proposal_routers(
     records: list[dict] = []
 
     for r_key in PROPOSAL_LEARNED_ROUTERS:
-        cols = PROPOSAL_ROUTER_SPECS[r_key]["features"]
+        spec = PROPOSAL_ROUTER_SPECS[r_key]
+        cols = spec["features"]
+        missing_fit = [c for c in cols if c not in dev_fit_clean.columns]
+        missing_cal = [c for c in cols if c not in dev_cal_clean.columns]
+        if missing_fit or missing_cal:
+            raise ValueError(
+                f"Router {r_key!r} missing required feature columns: fit={missing_fit}, cal={missing_cal}"
+            )
         x_fit = dev_fit_clean[cols].to_numpy(dtype=np.float64)
         x_cal = dev_cal_clean[cols].to_numpy(dtype=np.float64)
+        if not (np.all(np.isfinite(x_fit)) and np.all(np.isfinite(x_cal))):
+            raise ValueError(f"Router {r_key!r} received non-finite feature values")
+
+        is_interaction = spec.get("kind") == "ridge_interaction"
+        if is_interaction:
+            pair_a, pair_b = spec["interaction_pair"]
+            idx_a = cols.index(pair_a)
+            idx_b = cols.index(pair_b)
+        else:
+            idx_a = idx_b = -1
 
         best_key = None
         best_pred = None
         best_alpha = alphas[0]
 
         for alpha in alphas:
-            pred_model = ridge(alpha).fit(x_fit, y_fit)
+            if is_interaction:
+                pred_model = fit_ridge_with_interaction(x_fit, y_fit, alpha, idx_a, idx_b)
+            else:
+                pred_model = ridge(alpha).fit(x_fit, y_fit)
             scores_cal = pred_model.predict(x_cal)
             mask = select_topk_mask(scores_cal, ids_cal, k_cal, tie_keys=tie_cal)
             pred_cls = np.where(mask, pf_cal, p0_cal)
@@ -660,8 +765,9 @@ def fit_proposal_routers(
                 "fold": int(fold),
                 "seed": int(seed),
                 "router": r_key,
-                "label": PROPOSAL_ROUTER_SPECS[r_key]["label"],
-                "features": ",".join(cols),
+                "label": spec["label"],
+                "role": str(spec.get("role", "protocol")),
+                "features": ",".join(cols) + (f"+({spec['interaction_pair'][0]}*{spec['interaction_pair'][1]})" if is_interaction else ""),
                 "alpha": float(alpha),
                 "cal_accuracy": cal_acc,
                 "cal_defers": int(mask.sum()),

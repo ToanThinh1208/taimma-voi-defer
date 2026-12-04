@@ -107,9 +107,59 @@ def manifest(root, cfg, previous=None):
     return table.reset_index(drop=True)
 
 
-def read_image(path, corruption, cfg):
+def extract_row_bbox(row, frame: int) -> tuple[float, float, float, float] | None:
+    """Extract (x1, y1, x2, y2) bbox for a given frame index from a dict, Series, or namedtuple."""
+    prefix = f"f{int(frame)}_"
+    cols = (f"{prefix}x1", f"{prefix}y1", f"{prefix}x2", f"{prefix}y2")
+    vals = []
+    if isinstance(row, dict):
+        for col in cols:
+            if col not in row:
+                return None
+            vals.append(row[col])
+    else:
+        for col in cols:
+            if not hasattr(row, col):
+                return None
+            vals.append(getattr(row, col))
+    try:
+        x1, y1, x2, y2 = [float(v) for v in vals]
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(x1) and np.isfinite(y1) and np.isfinite(x2) and np.isfinite(y2)):
+        return None
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def read_image(path, corruption, cfg, bbox=None):
     with Image.open(path) as src:
-        im = src.convert("RGB").resize((cfg["image_size"],) * 2, Image.Resampling.BILINEAR)
+        im = src.convert("RGB")
+        if bbox is not None and cfg.get("crop", "full_frame") == "bbox":
+            x1, y1, x2, y2 = [float(v) for v in bbox]
+            w_img, h_img = im.size
+            bw = max(1.0, x2 - x1)
+            bh = max(1.0, y2 - y1)
+            pad = float(cfg.get("bbox_pad_ratio", 0.0))
+            cx1 = max(0, int(np.floor(x1 - pad * bw)))
+            cy1 = max(0, int(np.floor(y1 - pad * bh)))
+            cx2 = min(w_img, int(np.ceil(x2 + pad * bw)))
+            cy2 = min(h_img, int(np.ceil(y2 + pad * bh)))
+            if cx2 <= cx1:
+                if cx1 < w_img:
+                    cx2 = min(w_img, cx1 + 1)
+                else:
+                    cx1 = max(0, w_img - 1)
+                    cx2 = w_img
+            if cy2 <= cy1:
+                if cy1 < h_img:
+                    cy2 = min(h_img, cy1 + 1)
+                else:
+                    cy1 = max(0, h_img - 1)
+                    cy2 = h_img
+            im = im.crop((cx1, cy1, cx2, cy2))
+        im = im.resize((cfg["image_size"],) * 2, Image.Resampling.BILINEAR)
     if corruption == "gaussian":
         return im.filter(ImageFilter.GaussianBlur(cfg["gaussian_radius"]))
     if corruption == "motion":
@@ -150,12 +200,20 @@ def quality(im, log_roi_area, window=7):
     return np.array([float(log_roi_area), laplacian_var, local_contrast], dtype=np.float64)
 
 
-def pixel_content_hash(path: Path) -> tuple[str, int, int]:
-    """Hash raw decoded RGB pixel bytes + original (width, height) before resize."""
+def pixel_content_hash(path: Path, bbox=None) -> tuple[str, int, int]:
+    """Hash raw decoded RGB pixel bytes (optionally cropped to bbox) and return full-frame (W, H)."""
     with Image.open(path) as src:
         w, h = src.size
         im = src.convert("RGB")
-        h_obj = hashlib.sha256(f"{w}x{h}:".encode("utf-8"))
+        if bbox is not None:
+            x1, y1, x2, y2 = [float(v) for v in bbox]
+            cx1 = max(0, min(w - 1, int(np.floor(x1)))) if w > 0 else 0
+            cy1 = max(0, min(h - 1, int(np.floor(y1)))) if h > 0 else 0
+            cx2 = max(cx1 + 1, min(w, int(np.ceil(x2)))) if w > 0 else 0
+            cy2 = max(cy1 + 1, min(h, int(np.ceil(y2)))) if h > 0 else 0
+            im = im.crop((cx1, cy1, cx2, cy2))
+        cw, ch = im.size
+        h_obj = hashlib.sha256(f"{cw}x{ch}:".encode("utf-8"))
         h_obj.update(im.tobytes())
     return h_obj.hexdigest(), int(w), int(h)
 
@@ -582,6 +640,7 @@ def identify_pilot_tracks(
             "status": "unverified_missing_pilot_list",
             "anchor_sources": [],
             "manifest_path": None,
+            "legacy_split_seed": int(cfg.get("split_seed", 17)),
             "pilot_ids": [],
             "pilot_pixel_hashes": [],
             "pilot_inventory_records": [],
@@ -622,6 +681,7 @@ def identify_pilot_tracks(
         "status": status_tag,
         "anchor_sources": anchor_sources,
         "manifest_path": manifest_path_str,
+        "legacy_split_seed": int(cfg.get("split_seed", 17)),
         "pilot_ids": pilot_ids,
         "pilot_pixel_hashes": pilot_pixel_hashes,
         "pilot_inventory_records": pilot_inventory_records,
@@ -630,6 +690,52 @@ def identify_pilot_tracks(
         "matches_expected_count": bool(len(pilot_ids) == int(expected_pilot_count)),
         "warning": warning_msg,
     }
+
+
+def compare_pilot_ids_with_legacy_seed(root: Path, cfg: dict, pilot_info: dict) -> tuple[pd.DataFrame, dict]:
+    """Compare active pilot IDs against deterministic reconstruction from legacy split_seed."""
+    legacy_seed = int(pilot_info.get("legacy_split_seed", cfg.get("split_seed", 17)))
+    active_ids = sorted(str(t) for t in pilot_info.get("pilot_ids", []))
+    active_set = set(active_ids)
+
+    legacy_cfg = {
+        "split_seed": legacy_seed,
+        "dev_fit_fraction": float(cfg.get("dev_fit_fraction", 0.15)),
+        "dev_cal_fraction": float(cfg.get("dev_cal_fraction", 0.15)),
+        "eval_fraction": float(cfg.get("eval_fraction", 0.20)),
+    }
+    try:
+        reconstructed = manifest(Path(root), legacy_cfg, previous=None)
+        legacy_ids = sorted(reconstructed[reconstructed["split"].eq("eval")]["track_id"].astype(str).tolist())
+        recon_error = None
+    except Exception as exc:
+        legacy_ids = []
+        recon_error = str(exc)
+
+    legacy_set = set(legacy_ids)
+    only_active = sorted(active_set - legacy_set)
+    only_legacy = sorted(legacy_set - active_set)
+    diff_rows = [
+        {"track_id": tid, "presence": "historical_only"} for tid in only_active
+    ] + [
+        {"track_id": tid, "presence": "legacy_seed_only"} for tid in only_legacy
+    ]
+    diff_df = pd.DataFrame(diff_rows, columns=["track_id", "presence"])
+    stats = {
+        "legacy_split_seed": int(legacy_seed),
+        "pilot_source": str(pilot_info.get("source", "none")),
+        "pilot_status": str(pilot_info.get("status", "unknown")),
+        "pilot_ids_sha": pilot_info.get("pilot_ids_sha"),
+        "n_active_pilot": int(len(active_ids)),
+        "n_legacy_reconstructed": int(len(legacy_ids)),
+        "legacy_ids_sha": digest(legacy_ids) if legacy_ids else None,
+        "n_shared": int(len(active_set & legacy_set)),
+        "n_historical_only": int(len(only_active)),
+        "n_legacy_only": int(len(only_legacy)),
+        "exact_match_with_legacy_seed": bool(recon_error is None and active_set == legacy_set),
+        "reconstruction_error": recon_error,
+    }
+    return diff_df, stats
 
 
 def _assign_inner_roles(n_items: int, rng: np.random.Generator, cfg: dict) -> list[str]:
@@ -674,6 +780,215 @@ def _assign_inner_roles(n_items: int, rng: np.random.Generator, cfg: dict) -> li
     return perm_roles.tolist()
 
 
+def _build_frame_cluster_ids(df: pd.DataFrame) -> np.ndarray:
+    """Group tracks sharing any frame0 or frame15 image path via Union-Find."""
+    n = len(df)
+    if n == 0:
+        return np.empty(0, dtype=object)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    path_owner: dict[str, int] = {}
+    for idx, (f0, f15) in enumerate(zip(df["frame0"].astype(str), df["frame15"].astype(str))):
+        for p in (f0, f15):
+            prev = path_owner.get(p)
+            if prev is None:
+                path_owner[p] = idx
+            else:
+                _union(prev, idx)
+
+    return np.asarray([f"fc_{_find(i):06d}" for i in range(n)], dtype=object)
+
+
+def _resolve_group_keys(df: pd.DataFrame, group_by: str) -> tuple[np.ndarray, str]:
+    """Resolve group keys for clip, frame_cluster, or track splitting."""
+    mode = str(group_by or "track")
+    if mode == "clip":
+        if "origin_file" in df.columns and df["origin_file"].notna().all():
+            vals = df["origin_file"].astype(str).to_numpy()
+            if len(set(vals)) >= 2:
+                return vals, "clip"
+        mode = "frame_cluster"
+    if mode == "frame_cluster":
+        return _build_frame_cluster_ids(df), "frame_cluster"
+    return df["track_id"].astype(str).to_numpy(), "track"
+
+
+def _assign_grouped_outer_folds(
+    pool: pd.DataFrame,
+    group_by: str,
+    outer_folds: int,
+    split_seed: int,
+) -> tuple[np.ndarray, str]:
+    """Assign stratified outer folds keeping entire clips or frame-clusters together."""
+    keys, eff_mode = _resolve_group_keys(pool, group_by)
+    unique_keys = sorted(set(keys.tolist()))
+    if len(unique_keys) < outer_folds and eff_mode == "clip":
+        keys, eff_mode = _resolve_group_keys(pool, "frame_cluster")
+        unique_keys = sorted(set(keys.tolist()))
+    if len(unique_keys) < outer_folds and eff_mode != "track":
+        keys, eff_mode = _resolve_group_keys(pool, "track")
+        unique_keys = sorted(set(keys.tolist()))
+    if len(unique_keys) < outer_folds:
+        raise ValueError(f"Need at least {outer_folds} unique groups for outer CV, got {len(unique_keys)}")
+
+    has_lighting = "lighting_condition" in pool.columns and pool["lighting_condition"].nunique() > 1
+    rng = np.random.default_rng(int(split_seed))
+    key_to_indices: dict[str, list[int]] = {}
+    for idx, k in enumerate(keys):
+        key_to_indices.setdefault(str(k), []).append(idx)
+
+    # Shuffle deterministically first, then sort descending by group size for greedy balanced assignment.
+    perm_keys = [unique_keys[i] for i in rng.permutation(len(unique_keys))]
+    ordered_keys = sorted(perm_keys, key=lambda k: -len(key_to_indices[k]))
+
+    strata_col = [
+        (str(pool.iloc[i]["lighting_condition"]) if has_lighting else "all", int(pool.iloc[i]["class_id"]))
+        for i in range(len(pool))
+    ]
+    total_strata: dict[tuple[str, int], int] = {}
+    for st in strata_col:
+        total_strata[st] = total_strata.get(st, 0) + 1
+    target_total = len(pool) / float(outer_folds)
+
+    fold_sizes = np.zeros(outer_folds, dtype=np.float64)
+    fold_strata = [{} for _ in range(outer_folds)]
+    outer_fold = np.empty(len(pool), dtype=np.int64)
+
+    for g_key in ordered_keys:
+        idxs = key_to_indices[g_key]
+        g_size = len(idxs)
+        g_strata: dict[tuple[str, int], int] = {}
+        for idx in idxs:
+            st = strata_col[idx]
+            g_strata[st] = g_strata.get(st, 0) + 1
+
+        best_score = None
+        best_f = 0
+        for f in range(outer_folds):
+            # Penalize imbalance in (lighting, class) strata and overall fold size.
+            strata_pen = 0.0
+            for st, cnt in g_strata.items():
+                cur = fold_strata[f].get(st, 0)
+                tgt = total_strata[st] / float(outer_folds)
+                strata_pen += ((cur + cnt) - tgt) ** 2 - (cur - tgt) ** 2
+            size_pen = ((fold_sizes[f] + g_size) - target_total) ** 2 - (fold_sizes[f] - target_total) ** 2
+            # Give primary weight to strata balance while keeping total fold sizes well balanced.
+            score = (strata_pen + 0.25 * size_pen, fold_sizes[f], int(f))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_f = f
+
+        for idx in idxs:
+            outer_fold[idx] = best_f
+        fold_sizes[best_f] += g_size
+        for st, cnt in g_strata.items():
+            fold_strata[best_f][st] = fold_strata[best_f].get(st, 0) + cnt
+
+    return outer_fold, eff_mode
+
+
+def _assign_grouped_inner_roles(
+    non_test: pd.DataFrame,
+    group_by: str,
+    cfg: dict,
+    rng: np.random.Generator,
+) -> dict[int, str]:
+    """Assign inner roles on non-test tracks keeping frame-clusters disjoint across roles."""
+    keys, eff_mode = _resolve_group_keys(non_test, group_by)
+    if len(set(keys.tolist())) < 4 and eff_mode != "track":
+        keys = non_test["track_id"].astype(str).to_numpy()
+
+    p_cfg = cfg.get("proposal", cfg)
+    fit_frac = float(p_cfg.get("inner_dev_fit_fraction", 0.15))
+    cal_frac = float(p_cfg.get("inner_dev_cal_fraction", 0.15))
+    val_frac = float(p_cfg.get("train_val_fraction", 0.15))
+    bb_frac = max(0.1, 1.0 - fit_frac - cal_frac)
+    target_fracs = {
+        "backbone_train": bb_frac * (1.0 - val_frac),
+        "backbone_val": bb_frac * val_frac,
+        "dev_fit": fit_frac,
+        "dev_cal": cal_frac,
+    }
+    n_total = len(non_test)
+    target_counts = {r: n_total * target_fracs[r] for r in INNER_ROLES}
+
+    key_to_pos: dict[str, list[int]] = {}
+    for pos, k in enumerate(keys):
+        key_to_pos.setdefault(str(k), []).append(pos)
+    unique_keys = sorted(key_to_pos)
+    perm_keys = [unique_keys[i] for i in rng.permutation(len(unique_keys))]
+
+    # Guarantee at least one group in each role first (if >=4 groups), prioritizing backbone_train/val.
+    role_counts = {r: 0 for r in INNER_ROLES}
+    role_class_counts = {r: {} for r in INNER_ROLES}
+    total_class_counts = non_test["class_id"].value_counts().to_dict()
+    assigned_role: dict[str, str] = {}
+
+    # Sort remaining groups largest-first after seeding smallest/rare-class groups if needed.
+    ordered_keys = sorted(perm_keys, key=lambda k: -len(key_to_pos[k]))
+    for idx_g, g_key in enumerate(ordered_keys):
+        poss = key_to_pos[g_key]
+        g_size = len(poss)
+        g_classes: dict[int, int] = {}
+        for p in poss:
+            c = int(non_test.iloc[p]["class_id"])
+            g_classes[c] = g_classes.get(c, 0) + 1
+
+        # Pick role minimizing missing-class coverage penalty + size deficit from target_counts.
+        if idx_g < len(INNER_ROLES) and len(ordered_keys) >= len(INNER_ROLES):
+            empty_roles = [r for r in INNER_ROLES if role_counts[r] == 0]
+            cand_roles = empty_roles if empty_roles else list(INNER_ROLES)
+        else:
+            cand_roles = list(INNER_ROLES)
+
+        best_key = None
+        best_r = cand_roles[0]
+        for r_name in cand_roles:
+            # Prefer covering classes with 0 representation in backbone_train first, then others.
+            zero_bonus = 0.0
+            for c_id in g_classes:
+                if role_class_counts[r_name].get(c_id, 0) == 0:
+                    zero_bonus -= 50.0 if r_name == "backbone_train" else (20.0 if r_name == "backbone_val" else 5.0)
+            strata_pen = 0.0
+            for c_id, cnt in g_classes.items():
+                cur = role_class_counts[r_name].get(c_id, 0)
+                tgt = total_class_counts.get(c_id, 0) * target_fracs[r_name]
+                strata_pen += ((cur + cnt) - tgt) ** 2 - (cur - tgt) ** 2
+            size_pen = ((role_counts[r_name] + g_size) - target_counts[r_name]) ** 2 - (
+                role_counts[r_name] - target_counts[r_name]
+            ) ** 2
+            score = (zero_bonus + strata_pen + 0.5 * size_pen, role_counts[r_name] / max(1.0, target_counts[r_name]))
+            if best_key is None or score < best_key:
+                best_key = score
+                best_r = r_name
+
+        assigned_role[g_key] = best_r
+        role_counts[best_r] += g_size
+        for c_id, cnt in g_classes.items():
+            role_class_counts[best_r][c_id] = role_class_counts[best_r].get(c_id, 0) + cnt
+
+    out_map: dict[int, str] = {}
+    for g_key, poss in key_to_pos.items():
+        r_name = assigned_role[g_key]
+        for p in poss:
+            out_map[int(non_test.index[p])] = r_name
+    return out_map
+
+
 def build_proposal_manifest(
     valid_df: pd.DataFrame,
     pilot_info: dict,
@@ -684,8 +999,10 @@ def build_proposal_manifest(
     """Exclude historical pilot tracks & their pixel copies before dedup, then lock 3-fold outer splits."""
     p_cfg = cfg.get("proposal", cfg)
     outer_folds = int(p_cfg.get("outer_folds", 3))
-    primary_seed = int(p_cfg.get("primary_seed", cfg.get("split_seed", 17)))
+    split_seed = int(p_cfg.get("split_seed", p_cfg.get("primary_seed", cfg.get("split_seed", 17))))
     tie_seed = int(p_cfg.get("tie_break_seed", 202604))
+    outer_group_by = str(p_cfg.get("outer_split_group_by", "track"))
+    inner_group_by = str(p_cfg.get("inner_split_group_by", "track"))
 
     source_df = pre_dedup_df if pre_dedup_df is not None else valid_df
     excl_rows = [] if exclusions_df is None else exclusions_df.to_dict("records")
@@ -745,15 +1062,19 @@ def build_proposal_manifest(
         raise AssertionError("Collision in anonymous tie_break_key; increase hash length or change tie_break_seed")
     pool["tie_break_key"] = tie_keys
 
-    # Stratified 3 outer folds balanced across classes and total fold sizes (diff <= 1).
-    rng_outer = np.random.default_rng(primary_seed)
-    outer_fold = np.empty(len(pool), dtype=np.int64)
-    offset = 0
-    for _, grp in pool.groupby("class_id", sort=True):
-        idxs = rng_outer.permutation(grp.index.to_numpy())
-        for i, row_idx in enumerate(idxs):
-            outer_fold[row_idx] = (offset + i) % outer_folds
-        offset = (offset + len(idxs)) % outer_folds
+    # Stratified 3 outer folds (track-level for GTSRB; clip / frame_cluster-level for LISA).
+    if outer_group_by == "track":
+        rng_outer = np.random.default_rng(split_seed)
+        outer_fold = np.empty(len(pool), dtype=np.int64)
+        offset = 0
+        for _, grp in pool.groupby("class_id", sort=True):
+            idxs = rng_outer.permutation(grp.index.to_numpy())
+            for i, row_idx in enumerate(idxs):
+                outer_fold[row_idx] = (offset + i) % outer_folds
+            offset = (offset + len(idxs)) % outer_folds
+        outer_group_eff = "track"
+    else:
+        outer_fold, outer_group_eff = _assign_grouped_outer_folds(pool, outer_group_by, outer_folds, split_seed)
     pool["outer_fold"] = outer_fold
 
     # Inner roles per outer fold + explicit rare-class exception logging.
@@ -762,19 +1083,27 @@ def build_proposal_manifest(
         role_col = f"fold_{f}_role"
         roles = np.full(len(pool), "test", dtype=object)
         non_test = pool[pool["outer_fold"] != f]
-        rng_inner = np.random.default_rng(primary_seed * 100 + f)
-        for cls_id, grp in non_test.groupby("class_id", sort=True):
-            idxs = rng_inner.permutation(grp.index.to_numpy())
-            cls_roles = _assign_inner_roles(len(idxs), rng_inner, cfg)
-            for row_idx, r_name in zip(idxs, cls_roles):
+        rng_inner = np.random.default_rng(split_seed * 100 + f)
+        if inner_group_by == "track":
+            for cls_id, grp in non_test.groupby("class_id", sort=True):
+                idxs = rng_inner.permutation(grp.index.to_numpy())
+                cls_roles = _assign_inner_roles(len(idxs), rng_inner, cfg)
+                for row_idx, r_name in zip(idxs, cls_roles):
+                    roles[row_idx] = r_name
+        else:
+            role_map = _assign_grouped_inner_roles(non_test, inner_group_by, cfg, rng_inner)
+            for row_idx, r_name in role_map.items():
                 roles[row_idx] = r_name
+
+        for cls_id, grp in non_test.groupby("class_id", sort=True):
+            cls_roles = [str(roles[i]) for i in grp.index.to_numpy()]
             counts = {r: cls_roles.count(r) for r in INNER_ROLES}
             missing_roles = [r for r, cnt in counts.items() if cnt == 0]
             if missing_roles:
                 rare_rows.append({
                     "fold": int(f),
                     "class_id": int(cls_id),
-                    "non_test_tracks": int(len(idxs)),
+                    "non_test_tracks": int(len(grp)),
                     "backbone_train": counts["backbone_train"],
                     "backbone_val": counts["backbone_val"],
                     "dev_fit": counts["dev_fit"],
@@ -792,8 +1121,24 @@ def build_proposal_manifest(
     test_counts = sum((pool[f"fold_{f}_role"] == "test").astype(int) for f in range(outer_folds))
     if not np.all(test_counts == 1):
         raise AssertionError("Each proposal track must belong to test in exactly one fold")
+    if outer_group_eff == "clip" and "origin_file" in pool.columns:
+        seen_clips: dict[str, int] = {}
+        for f_val, clip_val in zip(pool["outer_fold"].tolist(), pool["origin_file"].astype(str).tolist()):
+            prev_f = seen_clips.get(clip_val)
+            if prev_f is not None and prev_f != int(f_val):
+                raise AssertionError(f"Clip {clip_val} crossed outer folds {prev_f} and {f_val}")
+            seen_clips[clip_val] = int(f_val)
+    if outer_group_eff in ("clip", "frame_cluster"):
+        seen_outer_paths: dict[str, int] = {}
+        for f_val, f0, f15 in zip(pool["outer_fold"].tolist(), pool["frame0"].astype(str), pool["frame15"].astype(str)):
+            for p_str in (f0, f15):
+                prev_f = seen_outer_paths.get(p_str)
+                if prev_f is not None and prev_f != int(f_val):
+                    raise AssertionError(f"Full-frame image {p_str} crossed outer folds {prev_f} and {f_val}")
+                seen_outer_paths[p_str] = int(f_val)
     for f in range(outer_folds):
         seen_hashes: dict[str, str] = {}
+        seen_paths: dict[str, str] = {}
         for role_name in ("test", *INNER_ROLES):
             sub = pool[pool[f"fold_{f}_role"] == role_name]
             for h_val in [*sub["frame0_pixel_sha"].tolist(), *sub["frame15_pixel_sha"].tolist()]:
@@ -801,6 +1146,12 @@ def build_proposal_manifest(
                 if prev_role is not None and prev_role != role_name:
                     raise AssertionError(f"Duplicate image content crosses fold {f} roles: {prev_role} vs {role_name}")
                 seen_hashes[h_val] = role_name
+            if inner_group_by == "frame_cluster":
+                for p_str in [*sub["frame0"].astype(str).tolist(), *sub["frame15"].astype(str).tolist()]:
+                    prev_role = seen_paths.get(p_str)
+                    if prev_role is not None and prev_role != role_name:
+                        raise AssertionError(f"Full-frame image {p_str} crosses fold {f} roles: {prev_role} vs {role_name}")
+                    seen_paths[p_str] = role_name
 
     updated_exclusions = pd.DataFrame(excl_rows, columns=["track_id", "class_id", "reason", "category", "detail"])
     rare_df = pd.DataFrame(
@@ -813,7 +1164,209 @@ def build_proposal_manifest(
         "n_pilot_excluded_present": int(len(pilot_rows)),
         "fold_test_sizes": fold_sizes,
         "rare_class_exceptions_count": int(len(rare_df)),
+        "split_seed": int(split_seed),
+        "tie_break_seed": int(tie_seed),
+        "manifest_source": "generated_from_split_seed",
         "roi_crop_corr_pool": roi_crop_correlation(pool, "proposal_pool"),
         "roi_crop_corr_pilot": roi_crop_correlation(pilot_rows, "pilot_eval"),
     }
+    if outer_group_by != "track" or inner_group_by != "track":
+        summary["outer_split_group_by"] = outer_group_by
+        summary["outer_split_group_effective"] = outer_group_eff
+        summary["inner_split_group_by"] = inner_group_by
+    if "log_roi_area_f15" in pool.columns and pool["log_roi_area_f15"].notna().any():
+        ratio = np.exp(
+            pd.to_numeric(pool["log_roi_area_f15"], errors="coerce")
+            - pd.to_numeric(pool["log_roi_area"], errors="coerce")
+        ).dropna()
+        if len(ratio) > 0:
+            summary["roi_growth_summary"] = {
+                "n": int(len(ratio)),
+                "median_f15_over_f0_area_ratio": float(np.median(ratio)),
+                "mean_f15_over_f0_area_ratio": float(np.mean(ratio)),
+                "pct_growing_f15_gt_f0": float(100.0 * np.mean(ratio > 1.0)),
+            }
+    if "lighting_condition" in pool.columns and pool["lighting_condition"].notna().any():
+        summary["lighting_counts"] = {
+            str(k): int(v) for k, v in sorted(pool["lighting_condition"].astype(str).value_counts().to_dict().items())
+        }
     return pool.reset_index(drop=True), updated_exclusions.reset_index(drop=True), rare_df, summary
+
+
+def load_and_verify_locked_proposal_manifest(
+    locked_manifest_path,
+    pre_dedup_df: pd.DataFrame,
+    pilot_info: dict,
+    cfg: dict,
+    exclusions_df: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Load an existing proposal manifest and strictly lock test, backbone_train/val, dev_fit, dev_cal roles."""
+    lock_path = Path(locked_manifest_path)
+    if not lock_path.is_file():
+        raise FileNotFoundError(f"Locked proposal manifest not found: {lock_path}")
+
+    p_cfg = cfg.get("proposal", cfg)
+    outer_folds = int(p_cfg.get("outer_folds", 3))
+    split_seed = int(p_cfg.get("split_seed", p_cfg.get("primary_seed", cfg.get("split_seed", 17))))
+    tie_seed = int(p_cfg.get("tie_break_seed", 202604))
+
+    locked_df = read_manifest_csv(lock_path)
+    role_cols = [f"fold_{f}_role" for f in range(outer_folds)]
+    required_cols = [
+        "class_id", "track_id", "frame0", "frame15", "log_roi_area", "roi_source",
+        "frame0_width", "frame0_height", "log_crop_area", "frame0_pixel_sha", "frame15_pixel_sha",
+        "tie_break_key", "outer_fold", *role_cols,
+    ]
+    missing = [c for c in required_cols if c not in locked_df.columns]
+    if missing:
+        raise ValueError(f"Locked proposal manifest {lock_path} is missing columns: {missing}")
+    if locked_df.empty:
+        raise ValueError(f"Locked proposal manifest {lock_path} is empty")
+    if locked_df["track_id"].duplicated().any():
+        raise ValueError(f"Duplicate track_id in locked proposal manifest {lock_path}")
+    if locked_df["tie_break_key"].duplicated().any():
+        raise ValueError(f"Duplicate tie_break_key in locked proposal manifest {lock_path}")
+
+    inv_idx = pre_dedup_df.set_index("track_id")
+    locked_ids = locked_df["track_id"].astype(str).tolist()
+    missing_inv = [tid for tid in locked_ids if tid not in inv_idx.index]
+    if missing_inv:
+        raise ValueError(f"Locked manifest contains tracks missing from Train.csv: {missing_inv[:5]}")
+
+    aligned_inv = inv_idx.reindex(locked_ids).reset_index()
+    for col in ("class_id", "frame0", "frame15", "frame0_width", "frame0_height", "frame0_pixel_sha", "frame15_pixel_sha"):
+        left = locked_df[col].astype(str).reset_index(drop=True)
+        right = aligned_inv[col].astype(str).reset_index(drop=True)
+        if col in ("class_id", "frame0_width", "frame0_height"):
+            left_num = locked_df[col].astype(int).reset_index(drop=True)
+            right_num = aligned_inv[col].astype(int).reset_index(drop=True)
+            if not left_num.equals(right_num):
+                raise ValueError(f"Locked manifest column {col} mismatches Train.csv inventory")
+        elif not left.equals(right):
+            raise ValueError(f"Locked manifest column {col} mismatches Train.csv inventory")
+
+    for col in ("log_roi_area", "log_crop_area"):
+        if not np.allclose(
+            locked_df[col].astype(float).to_numpy(),
+            aligned_inv[col].astype(float).to_numpy(),
+            rtol=1e-6,
+            atol=1e-9,
+        ):
+            raise ValueError(f"Locked manifest column {col} mismatches Train.csv inventory")
+
+    pilot_set = set(str(t) for t in pilot_info.get("pilot_ids", []))
+    pilot_rows = pre_dedup_df[pre_dedup_df["track_id"].astype(str).isin(pilot_set)].copy()
+    pilot_pixel_hashes = (
+        set(pilot_rows["frame0_pixel_sha"].tolist())
+        | set(pilot_rows["frame15_pixel_sha"].tolist())
+        | set(pilot_info.get("pilot_pixel_hashes", []))
+    )
+    pool = locked_df.copy().reset_index(drop=True)
+    pool["track_id"] = pool["track_id"].astype(str)
+    pool["class_id"] = pool["class_id"].astype(int)
+    pool["outer_fold"] = pool["outer_fold"].astype(int)
+    pool["tie_break_key"] = pool["tie_break_key"].astype(str)
+
+    if not set(pool["track_id"]).isdisjoint(pilot_set):
+        raise AssertionError("Pilot track leaked into locked proposal manifest")
+    pool_pixel_hashes = set(pool["frame0_pixel_sha"].tolist()) | set(pool["frame15_pixel_sha"].tolist())
+    if len(pool_pixel_hashes & pilot_pixel_hashes) != 0:
+        raise AssertionError("Pilot image pixel hash leaked into locked proposal manifest")
+
+    valid_roles = {"test", *INNER_ROLES}
+    for f in range(outer_folds):
+        r_col = f"fold_{f}_role"
+        vals = set(pool[r_col].astype(str))
+        if not vals.issubset(valid_roles):
+            raise ValueError(f"Locked manifest {r_col} contains invalid roles: {sorted(vals - valid_roles)}")
+        if not ((pool[r_col].astype(str) == "test") == (pool["outer_fold"] == f)).all():
+            raise ValueError(f"Locked manifest {r_col}=='test' disagrees with outer_fold=={f}")
+        seen_hashes: dict[str, str] = {}
+        for role_name in ("test", *INNER_ROLES):
+            sub = pool[pool[r_col].astype(str) == role_name]
+            for h_val in [*sub["frame0_pixel_sha"].tolist(), *sub["frame15_pixel_sha"].tolist()]:
+                prev_role = seen_hashes.get(h_val)
+                if prev_role is not None and prev_role != role_name:
+                    raise AssertionError(f"Duplicate image content crosses locked fold {f} roles: {prev_role} vs {role_name}")
+                seen_hashes[h_val] = role_name
+
+    test_counts = sum((pool[f"fold_{f}_role"].astype(str) == "test").astype(int) for f in range(outer_folds))
+    if not np.all(test_counts == 1):
+        raise AssertionError("Each track in locked manifest must belong to test in exactly one fold")
+
+    # Rebuild rare_class_exceptions & exclusions consistently from locked pool.
+    rare_rows = []
+    for f in range(outer_folds):
+        r_col = f"fold_{f}_role"
+        non_test = pool[pool["outer_fold"] != f]
+        for cls_id, grp in non_test.groupby("class_id", sort=True):
+            roles_list = grp[r_col].astype(str).tolist()
+            counts = {r: roles_list.count(r) for r in INNER_ROLES}
+            missing_roles = [r for r, cnt in counts.items() if cnt == 0]
+            if missing_roles:
+                rare_rows.append({
+                    "fold": int(f),
+                    "class_id": int(cls_id),
+                    "non_test_tracks": int(len(grp)),
+                    "backbone_train": counts["backbone_train"],
+                    "backbone_val": counts["backbone_val"],
+                    "dev_fit": counts["dev_fit"],
+                    "dev_cal": counts["dev_cal"],
+                    "missing_roles": ",".join(missing_roles),
+                })
+
+    pool_set = set(pool["track_id"])
+    excl_rows = [] if exclusions_df is None else exclusions_df.to_dict("records")
+    seen_non_pilot_hashes: dict[str, str] = {}
+    for r in pool.sort_values("track_id").itertuples(index=False):
+        seen_non_pilot_hashes[r.frame0_pixel_sha] = r.track_id
+        seen_non_pilot_hashes[r.frame15_pixel_sha] = r.track_id
+    for r in pre_dedup_df.sort_values("track_id").itertuples(index=False):
+        tid = str(r.track_id)
+        if tid in pool_set:
+            continue
+        if tid in pilot_set:
+            excl_rows.append({
+                "track_id": tid,
+                "class_id": int(r.class_id),
+                "reason": "pilot_excluded",
+                "category": "pilot_exclusion",
+                "detail": str(pilot_info.get("source", "pilot")),
+            })
+        elif r.frame0_pixel_sha in pilot_pixel_hashes or r.frame15_pixel_sha in pilot_pixel_hashes:
+            excl_rows.append({
+                "track_id": tid,
+                "class_id": int(r.class_id),
+                "reason": "duplicate_of_pilot_image",
+                "category": "duplicate_image_content",
+                "detail": "pixel hash matches historical pilot track",
+            })
+        else:
+            dup_of = seen_non_pilot_hashes.get(r.frame0_pixel_sha) or seen_non_pilot_hashes.get(r.frame15_pixel_sha)
+            excl_rows.append({
+                "track_id": tid,
+                "class_id": int(r.class_id),
+                "reason": "duplicate_image_content" if dup_of is not None else "excluded_from_locked_manifest",
+                "category": "duplicate_image_content" if dup_of is not None else "locked_manifest_exclusion",
+                "detail": f"duplicates={dup_of}" if dup_of is not None else str(lock_path),
+            })
+
+    updated_exclusions = pd.DataFrame(excl_rows, columns=["track_id", "class_id", "reason", "category", "detail"])
+    rare_df = pd.DataFrame(
+        rare_rows,
+        columns=["fold", "class_id", "non_test_tracks", *INNER_ROLES, "missing_roles"],
+    )
+    fold_sizes = {int(f): int((pool["outer_fold"] == f).sum()) for f in range(outer_folds)}
+    summary = {
+        "n_pool": int(len(pool)),
+        "n_pilot_excluded_present": int(len(pilot_rows)),
+        "fold_test_sizes": fold_sizes,
+        "rare_class_exceptions_count": int(len(rare_df)),
+        "split_seed": int(split_seed),
+        "tie_break_seed": int(tie_seed),
+        "manifest_source": "locked_external_manifest",
+        "locked_manifest_path": str(lock_path),
+        "roi_crop_corr_pool": roi_crop_correlation(pool, "proposal_pool"),
+        "roi_crop_corr_pilot": roi_crop_correlation(pilot_rows, "pilot_eval"),
+    }
+    return pool, updated_exclusions.reset_index(drop=True), rare_df, summary

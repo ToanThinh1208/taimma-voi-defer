@@ -392,33 +392,49 @@ def run(data, out, config=REPO / "configs/gtsrb.yaml", checkpoints=None, previou
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["legacy", "proposal"], default="legacy")
+    parser.add_argument("--dataset", choices=["gtsrb", "lisa_sign", "lisa_light"], default=None)
     parser.add_argument("--run-mode", choices=["smoke_test", "full"], default="smoke_test")
     parser.add_argument("--smoke-data-mode", choices=["synthetic", "dataset"], default="synthetic")
     parser.add_argument("--data", default=None)
     parser.add_argument("--out", default=None)
-    parser.add_argument("--config", default=REPO / "configs/gtsrb.yaml")
+    parser.add_argument("--config", default=None)
     parser.add_argument("--checkpoints")
     parser.add_argument("--manifest", dest="previous")
     parser.add_argument("--old-results", dest="old_results")
     parser.add_argument("--pilot-manifest", dest="pilot_manifest")
     parser.add_argument("--pilot-ids-sha", dest="pilot_ids_sha")
     parser.add_argument("--allow-unverified-pilot", action="store_true")
+    parser.add_argument("--reconstruct-pilot-from-legacy-seed", action="store_true")
+    parser.add_argument("--train-seeds", default=None, help="Comma-separated training seeds, e.g. 17,29,42,53,71")
+    parser.add_argument("--locked-manifest", dest="locked_manifest", default=None)
+    parser.add_argument("--seed17-results", dest="seed17_results", default=None)
+    parser.add_argument("--enforce-seed17-regression", action="store_true", default=None)
     parser.add_argument("--device")
     args = parser.parse_args()
+    cfg_path = Path(args.config) if args.config else (REPO / f"configs/{args.dataset or 'gtsrb'}.yaml")
     if args.mode == "proposal":
         from .proposal_pipeline import run_proposal_all
 
+        parsed_seeds = (
+            [int(tok.strip()) for tok in args.train_seeds.split(",") if tok.strip()]
+            if args.train_seeds else None
+        )
         run_proposal_all(
             data_path=args.data,
             out_dir=args.out,
-            config_path=args.config,
+            config_path=cfg_path,
             run_mode=args.run_mode,
             smoke_data_mode=args.smoke_data_mode,
             old_results_dir=args.old_results,
             pilot_manifest_path=args.pilot_manifest or args.previous,
             pilot_ids_sha=args.pilot_ids_sha,
             allow_unverified_pilot=args.allow_unverified_pilot,
+            reconstruct_pilot_from_legacy_seed=args.reconstruct_pilot_from_legacy_seed,
             device_str=args.device,
+            train_seeds=parsed_seeds,
+            locked_manifest_path=args.locked_manifest,
+            reuse_seed17_dir=args.seed17_results,
+            enforce_seed17_regression=args.enforce_seed17_regression,
         )
         return
     if not args.data:
@@ -426,7 +442,7 @@ def main():
     run(
         data=args.data,
         out=args.out or "results",
-        config=args.config,
+        config=cfg_path,
         checkpoints=args.checkpoints,
         previous=args.previous,
         device=args.device,

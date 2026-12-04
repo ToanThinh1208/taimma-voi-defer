@@ -466,6 +466,8 @@ def compare_router_pair_fixed_budget(
     only_b_intro = 0
     sum_g_only_a = 0
     sum_g_only_b = 0
+    n_only_a_correct = 0
+    n_only_b_correct = 0
     per_fold = []
 
     for grp_val, block in sub.groupby(group_col, sort=True):
@@ -491,8 +493,13 @@ def compare_router_pair_fixed_budget(
                 f"Expected |only_A| == |only_B| in {group_col}={grp_val}: {int(only_a.sum())} != {int(only_b.sum())}"
             )
 
-        c_a = np.where(m_a, pf_ok, p0_ok)
-        c_b = np.where(m_b, pf_ok, p0_ok)
+        c_a = np.where(m_a, pf_ok, p0_ok).astype(bool)
+        c_b = np.where(m_b, pf_ok, p0_ok).astype(bool)
+        fold_only_a_ok = int(np.sum(c_a & (~c_b)))
+        fold_only_b_ok = int(np.sum((~c_a) & c_b))
+        n_only_a_correct += fold_only_a_ok
+        n_only_b_correct += fold_only_b_ok
+
         diff_fold_acc = float(c_a.mean() - c_b.mean())
         expected_fold_diff = float((gain[only_a].sum() - gain[only_b].sum()) / float(n))
         if abs(diff_fold_acc - expected_fold_diff) > 1e-12:
@@ -523,6 +530,8 @@ def compare_router_pair_fixed_budget(
             "only_a_introduced": int(np.sum(only_a & (gain == -1))),
             "only_b_fixed": int(np.sum(only_b & (gain == 1))),
             "only_b_introduced": int(np.sum(only_b & (gain == -1))),
+            "n_only_a_correct": fold_only_a_ok,
+            "n_only_b_correct": fold_only_b_ok,
             "diff_pp": float(100.0 * diff_fold_acc),
         })
 
@@ -531,6 +540,7 @@ def compare_router_pair_fixed_budget(
     expected_diff = (sum_g_only_a - sum_g_only_b) / float(total_n)
     if abs((acc_a - acc_b) - expected_diff) > 1e-12:
         raise AssertionError("Pooled accuracy diff != (sum g_onlyA - sum g_onlyB) / N")
+    n_disagree_corr = int(n_only_a_correct + n_only_b_correct)
 
     return {
         "condition": str(condition),
@@ -551,20 +561,10 @@ def compare_router_pair_fixed_budget(
         "only_b_introduced": int(only_b_intro),
         "sum_g_only_a": int(sum_g_only_a),
         "sum_g_only_b": int(sum_g_only_b),
-        "n_only_a_correct": int((total_correct_a - total_correct_b + sum_g_only_b) if False else sum(
-            int(np.sum(
-                (np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_a], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy()))
-                & (~np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_b], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy()))
-            ))
-            for _, b in sub.groupby(group_col, sort=True)
-        )),
-        "n_only_b_correct": int(sum(
-            int(np.sum(
-                (~np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_a], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy()))
-                & np.where(select_topk_mask(proposal_router_scores(b, (router_a, router_b))[router_b], b["track_id"].to_numpy(), budget_k(len(b), float(budget)), _tie_keys_from_df(b)), b["pf"].to_numpy() == b["class_id"].to_numpy(), b["p0"].to_numpy() == b["class_id"].to_numpy())
-            ))
-            for _, b in sub.groupby(group_col, sort=True)
-        )),
+        "n_only_a_correct": int(n_only_a_correct),
+        "n_only_b_correct": int(n_only_b_correct),
+        "n_disagree_correctness": n_disagree_corr,
+        "p_disagree_correctness": float(n_disagree_corr / float(total_n)),
         "per_fold": per_fold,
     }
 
@@ -1116,3 +1116,720 @@ def verify_proposal_invariants(
                 evaluate_rq2_dual_oracle(work, condition_pairs=valid_pairs, router_keys=rq2_keys, budget=budget, group_col=group_col)
 
     return {"blocks_checked": blocks_checked, "k_values": sorted(k_values), "all_passed": True}
+
+
+def format_table5_overlap_display(ov_df: pd.DataFrame, group_col: str = "fold") -> pd.DataFrame:
+    """Format Table 5 overlap counts with unambiguous Vietnamese labels and verify both + exclusive == k."""
+    if ov_df.empty:
+        return pd.DataFrame()
+    rows = []
+    for r in ov_df.itertuples(index=False):
+        both_sel = int(r.both_selected)
+        only_a = int(r.only_a_selected)
+        only_b = int(r.only_b_selected)
+        k_val = int(r.k)
+        if only_a != only_b:
+            raise AssertionError(f"Table 5 invariant failed: only_a_selected ({only_a}) != only_b_selected ({only_b})")
+        if both_sel + only_a != k_val:
+            raise AssertionError(f"Table 5 invariant failed: Cả hai chọn ({both_sel}) + Chỉ một bên chọn ({only_a}) != k ({k_val})")
+        rows.append({
+            group_col: str(getattr(r, group_col)),
+            "router_a": str(r.router_a),
+            "router_b": str(r.router_b),
+            "N": int(r.n_tracks),
+            "Tổng quota (k)": k_val,
+            "Cả hai chọn": both_sel,
+            "Chỉ một bên chọn (mỗi bên)": only_a,
+            "Riêng A sửa sai": int(r.only_a_fixed),
+            "Riêng A làm sai": int(r.only_a_introduced),
+            "Riêng A ròng": int(r.only_a_net_gain),
+            "Riêng B sửa sai": int(r.only_b_fixed),
+            "Riêng B làm sai": int(r.only_b_introduced),
+            "Riêng B ròng": int(r.only_b_net_gain),
+            "Chênh ròng (A−B)": int(r.net_gain_diff),
+            "Chênh (pp)": float(r.diff_pp),
+        })
+    return pd.DataFrame(rows)
+
+
+def evaluate_multiseed_fixed_budget(
+    oof_all_df: pd.DataFrame,
+    budgets=(PRIMARY_BUDGET,),
+    router_keys=None,
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Evaluate fixed-budget top-k per (seed, fold, condition, budget), verifying identical track alignment."""
+    from .routers import PROPOSAL_ALL_ROUTERS
+
+    if oof_all_df.empty:
+        return pd.DataFrame()
+    work = oof_all_df.copy()
+    if "seed" not in work.columns:
+        work["seed"] = 0
+    keys = tuple(router_keys) if router_keys is not None else PROPOSAL_ALL_ROUTERS
+    seeds = sorted(int(s) for s in work["seed"].unique())
+
+    ref_tracks = None
+    parts = []
+    for s_val in seeds:
+        sub = work[work["seed"] == s_val].copy()
+        cur_tracks = (
+            sub.sort_values([group_col, "condition", "track_id"])[[group_col, "condition", "track_id"]]
+            .reset_index(drop=True)
+        )
+        if ref_tracks is None:
+            ref_tracks = cur_tracks
+        elif not cur_tracks.equals(ref_tracks):
+            raise AssertionError(f"Seed {s_val} OOF track set/alignment differs from seed {seeds[0]}")
+        res = evaluate_proposal_fixed_budget(sub, budgets=budgets, router_keys=keys, group_col=group_col)
+        res["seed"] = int(s_val)
+        parts.append(res)
+    return pd.concat(parts, ignore_index=True)
+
+
+def build_multiseed_contrasts(
+    fixed_all_df: pd.DataFrame,
+    budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build per-(seed, fold) contrasts and cross-seed summary (separating ROI−Margin and ROI−g0)."""
+    if fixed_all_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    work = fixed_all_df.copy()
+    if "seed" not in work.columns:
+        work["seed"] = 0
+    work = work[
+        (work["condition"].astype(str) == str(condition))
+        & np.isclose(work["budget"].astype(float), float(budget), atol=1e-9)
+    ].copy()
+    if work.empty:
+        raise ValueError(f"No rows for condition={condition!r}, budget={budget} in fixed_all_df")
+
+    seeds = sorted(int(s) for s in work["seed"].unique())
+    track_routers = [
+        r for r in ("margin", "confidence", "g0", "g1_roi", "ridge_crop", "g1_roi_interact", "ridge_crop_interact")
+        if r in set(work["router"].astype(str))
+    ]
+    by_seed_rows = []
+    for s_val in seeds:
+        sub_s = work[work["seed"] == s_val].copy()
+        fc = build_rq1_fold_contrasts(sub_s, budget=budget, condition=condition, group_col=group_col)
+        fc["seed"] = int(s_val)
+        for r_key in ("ridge_crop", "g1_roi_interact", "ridge_crop_interact"):
+            if r_key not in track_routers:
+                continue
+            r_df = sub_s[sub_s["router"].astype(str) == r_key].set_index(group_col)
+            nets, accs = [], []
+            for grp_val in fc[group_col]:
+                if grp_val == "pooled":
+                    tot_n = int(fc[fc[group_col] == "pooled"]["n_tracks"].iloc[0])
+                    tot_net = float(r_df["net_correct_gain"].sum())
+                    tot_acc = 100.0 * float((r_df["accuracy"] * r_df["n_tracks"]).sum()) / float(tot_n)
+                    nets.append(_clean_int_or_float(tot_net))
+                    accs.append(tot_acc)
+                else:
+                    g_key = int(grp_val) if str(grp_val).isdigit() else grp_val
+                    nets.append(_clean_int_or_float(float(r_df.loc[g_key, "net_correct_gain"])))
+                    accs.append(100.0 * float(r_df.loc[g_key, "accuracy"]))
+            fc[f"{r_key}_net_gain"] = nets
+            fc[f"{r_key}_acc_pct"] = accs
+        if "g1_roi_interact_net_gain" in fc.columns:
+            fc["roi_interact_minus_g1_roi_net_gain"] = fc["g1_roi_interact_net_gain"] - fc["g1_roi_net_gain"]
+            fc["roi_interact_minus_g1_roi_pp"] = fc["g1_roi_interact_acc_pct"] - fc["g1_roi_acc_pct"]
+            fc["roi_interact_minus_g0_net_gain"] = fc["g1_roi_interact_net_gain"] - fc["g0_net_gain"]
+            fc["roi_interact_minus_g0_pp"] = fc["g1_roi_interact_acc_pct"] - fc["g0_acc_pct"]
+        if "ridge_crop_interact_net_gain" in fc.columns:
+            fc["crop_interact_minus_crop_net_gain"] = fc["ridge_crop_interact_net_gain"] - fc["ridge_crop_net_gain"]
+            fc["crop_interact_minus_crop_pp"] = fc["ridge_crop_interact_acc_pct"] - fc["ridge_crop_acc_pct"]
+            fc["crop_interact_minus_g0_net_gain"] = fc["ridge_crop_interact_net_gain"] - fc["g0_net_gain"]
+            fc["crop_interact_minus_g0_pp"] = fc["ridge_crop_interact_acc_pct"] - fc["g0_acc_pct"]
+        by_seed_rows.append(fc)
+
+    by_seed_fold_df = pd.concat(by_seed_rows, ignore_index=True)
+
+    pooled_df = by_seed_fold_df[by_seed_fold_df[group_col] == "pooled"].sort_values("seed").reset_index(drop=True)
+    contrast_specs = [
+        ("g1_roi_vs_margin", "Ridge + ROI (g1_roi) − Margin (Chính H1)", "primary", "roi_minus_margin_net_gain", "roi_minus_margin_pp"),
+        ("g1_roi_vs_g0", "Ridge + ROI (g1_roi) − Ridge xác suất (g0) (Giá trị ROI)", "secondary_clean", "roi_minus_g0_net_gain", "roi_minus_g0_pp"),
+    ]
+    if "ridge_crop_net_gain" in pooled_df.columns:
+        pooled_df["crop_minus_margin_net_gain"] = pooled_df["ridge_crop_net_gain"] - pooled_df["margin_net_gain"]
+        pooled_df["crop_minus_margin_pp"] = pooled_df["ridge_crop_acc_pct"] - pooled_df["margin_acc_pct"]
+        pooled_df["crop_minus_g0_net_gain"] = pooled_df["ridge_crop_net_gain"] - pooled_df["g0_net_gain"]
+        pooled_df["crop_minus_g0_pp"] = pooled_df["ridge_crop_acc_pct"] - pooled_df["g0_acc_pct"]
+        contrast_specs.extend([
+            ("ridge_crop_vs_margin", "Ridge + crop − Margin", "secondary_clean", "crop_minus_margin_net_gain", "crop_minus_margin_pp"),
+            ("ridge_crop_vs_g0", "Ridge + crop − Ridge xác suất (g0)", "secondary_clean", "crop_minus_g0_net_gain", "crop_minus_g0_pp"),
+        ])
+    if "roi_interact_minus_g0_net_gain" in pooled_df.columns:
+        contrast_specs.extend([
+            ("g1_roi_interact_vs_g0", "Ridge + ROI + ROI×Margin − g0 (Thăm dò)", "exploratory_interaction", "roi_interact_minus_g0_net_gain", "roi_interact_minus_g0_pp"),
+            ("g1_roi_interact_vs_g1_roi", "Ridge + ROI + ROI×Margin − g1_roi (Thăm dò)", "exploratory_interaction", "roi_interact_minus_g1_roi_net_gain", "roi_interact_minus_g1_roi_pp"),
+        ])
+    if "crop_interact_minus_g0_net_gain" in pooled_df.columns:
+        contrast_specs.extend([
+            ("ridge_crop_interact_vs_g0", "Ridge + crop + crop×Margin − g0 (Thăm dò)", "exploratory_interaction", "crop_interact_minus_g0_net_gain", "crop_interact_minus_g0_pp"),
+            ("ridge_crop_interact_vs_ridge_crop", "Ridge + crop + crop×Margin − Ridge + crop (Thăm dò)", "exploratory_interaction", "crop_interact_minus_crop_net_gain", "crop_interact_minus_crop_pp"),
+        ])
+
+    summary_rows = []
+    for cmp_key, label, family, net_col, pp_col in contrast_specs:
+        nets = pooled_df[net_col].to_numpy(dtype=np.float64)
+        pps = pooled_df[pp_col].to_numpy(dtype=np.float64)
+        row = {
+            "comparison": cmp_key,
+            "label": label,
+            "family": family,
+            "condition": str(condition),
+            "budget": float(budget),
+            "n_tracks_per_seed": int(pooled_df["n_tracks"].iloc[0]),
+            "k_per_seed": int(pooled_df["k"].iloc[0]),
+            "n_seeds": int(len(seeds)),
+            "seeds": ",".join(str(s) for s in seeds),
+            "mean_net_diff": float(np.mean(nets)),
+            "sd_net_diff": float(np.std(nets, ddof=1)) if len(nets) > 1 else 0.0,
+            "min_net_diff": float(np.min(nets)),
+            "max_net_diff": float(np.max(nets)),
+            "mean_diff_pp": float(np.mean(pps)),
+            "sd_diff_pp": float(np.std(pps, ddof=1)) if len(pps) > 1 else 0.0,
+            "min_diff_pp": float(np.min(pps)),
+            "max_diff_pp": float(np.max(pps)),
+        }
+        for s_val, n_val, p_val in zip(pooled_df["seed"].tolist(), nets.tolist(), pps.tolist()):
+            row[f"seed_{int(s_val)}_net_diff"] = _clean_int_or_float(n_val)
+            row[f"seed_{int(s_val)}_diff_pp"] = float(p_val)
+        summary_rows.append(row)
+
+    return by_seed_fold_df, pd.DataFrame(summary_rows)
+
+
+def evaluate_roi_size_stratification(
+    dev_fit_all_df: pd.DataFrame,
+    oof_all_df: pd.DataFrame,
+    budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    routers=("g1_roi", "g0", "margin", "confidence", "ridge_crop", "g1_roi_interact", "ridge_crop_interact"),
+    size_col: str = "log_roi_area",
+    group_col: str = "fold",
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Stratify test tracks by dev_fit-learned tertiles after selecting whole-fold top-k masks.
+
+    Returns (by_seed_df, summary_df, thresholds_df).
+    """
+    from .routers import PROPOSAL_DISPLAY_LABELS
+
+    if dev_fit_all_df.empty or oof_all_df.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    if size_col not in dev_fit_all_df.columns or size_col not in oof_all_df.columns:
+        raise ValueError(f"Missing size_col={size_col!r} for stratification")
+
+    oof_sub = oof_all_df[oof_all_df["condition"].astype(str) == str(condition)].copy()
+    if "seed" not in oof_sub.columns:
+        oof_sub["seed"] = 0
+    if group_col not in oof_sub.columns:
+        oof_sub[group_col] = 0
+
+    fit_work = dev_fit_all_df.copy()
+    if "seed" not in fit_work.columns:
+        fit_work["seed"] = int(oof_sub["seed"].iloc[0])
+    if group_col not in fit_work.columns:
+        fit_work[group_col] = 0
+    if "condition" in fit_work.columns:
+        fit_work = fit_work[fit_work["condition"].astype(str) == "clean_clean"].copy()
+
+    # Learn 1/3 and 2/3 tertile thresholds strictly on dev_fit of each fold (independent of test & seed).
+    ref_seed = int(sorted(fit_work["seed"].unique())[0])
+    fit_ref = fit_work[fit_work["seed"] == ref_seed]
+    thresholds = {}
+    thresh_rows = []
+    for grp_val, grp_fit in fit_ref.groupby(group_col, sort=True):
+        vals = pd.to_numeric(grp_fit[size_col], errors="coerce").dropna().to_numpy(dtype=np.float64)
+        if len(vals) < 3:
+            raise ValueError(f"Need >=3 dev_fit tracks in {group_col}={grp_val} to compute tertiles")
+        q33, q67 = [float(x) for x in np.quantile(vals, [1.0 / 3.0, 2.0 / 3.0])]
+        thresholds[int(grp_val)] = (q33, q67)
+        thresh_rows.append({
+            group_col: int(grp_val),
+            "size_col": str(size_col),
+            "n_dev_fit": int(len(vals)),
+            "q33_log": q33,
+            "q67_log": q67,
+            "q33_area_px2": float(np.exp(q33)),
+            "q67_area_px2": float(np.exp(q67)),
+        })
+    thresholds_df = pd.DataFrame(thresh_rows)
+
+    strata_order = [("small", "Nhỏ (≤1/3)"), ("medium", "Vừa (1/3–2/3)"), ("large", "Lớn (>2/3)")]
+    active_routers = tuple(r for r in routers if r in set(routers))
+    if "g0" not in active_routers:
+        active_routers = ("g0", *active_routers)
+
+    seeds = sorted(int(s) for s in oof_sub["seed"].unique())
+    by_seed_rows = []
+
+    for s_val in seeds:
+        s_oof = oof_sub[oof_sub["seed"] == s_val]
+        fold_accum: dict[tuple[str, str], dict] = {}
+
+        for grp_val, block in s_oof.groupby(group_col, sort=True):
+            grp_int = int(grp_val)
+            q33, q67 = thresholds[grp_int]
+            n_f = len(block)
+            k_f = budget_k(n_f, float(budget))
+            ids = block["track_id"].to_numpy()
+            tie_keys = _tie_keys_from_df(block)
+            y = block["class_id"].to_numpy(dtype=np.int64)
+            p0_ok = (block["p0"].to_numpy(dtype=np.int64) == y).astype(np.int64)
+            pf_ok = (block["pf"].to_numpy(dtype=np.int64) == y).astype(np.int64)
+            gain = pf_ok - p0_ok
+            sz = block[size_col].to_numpy(dtype=np.float64)
+            stratum_masks = {
+                "small": sz <= q33,
+                "medium": (sz > q33) & (sz <= q67),
+                "large": sz > q67,
+            }
+            if int(sum(int(m.sum()) for m in stratum_masks.values())) != n_f:
+                raise AssertionError(f"Strata partition mismatch in fold {grp_int}")
+
+            # Select top-k on the ENTIRE fold first before slicing by size stratum.
+            scores = proposal_router_scores(block, router_keys=active_routers)
+            fold_masks = {
+                r_key: select_topk_mask(scores[r_key], ids, k_f, tie_keys=tie_keys)
+                for r_key in active_routers
+            }
+            m_g0 = fold_masks["g0"]
+
+            for r_key in active_routers:
+                m_r = fold_masks[r_key]
+                sum_n_check = 0
+                sum_sel_check = 0
+                sum_net_check = 0
+                for st_key, _ in strata_order:
+                    sm = stratum_masks[st_key]
+                    n_st = int(sm.sum())
+                    sel_r = m_r & sm
+                    sel_g0 = m_g0 & sm
+                    fixed_r = int(np.sum(sel_r & (gain == 1)))
+                    intro_r = int(np.sum(sel_r & (gain == -1)))
+                    net_r = fixed_r - intro_r
+                    fixed_g0 = int(np.sum(sel_g0 & (gain == 1)))
+                    intro_g0 = int(np.sum(sel_g0 & (gain == -1)))
+                    net_g0 = fixed_g0 - intro_g0
+                    sum_n_check += n_st
+                    sum_sel_check += int(sel_r.sum())
+                    sum_net_check += net_r
+
+                    acc_key = (r_key, st_key)
+                    slot = fold_accum.setdefault(acc_key, {
+                        "n_tracks": 0, "k_total": 0, "n_total": 0,
+                        "n_selected": 0, "fixed_errors": 0, "introduced_errors": 0, "net_correct_gain": 0,
+                        "n_selected_g0": 0, "fixed_g0": 0, "intro_g0": 0, "net_gain_g0": 0,
+                    })
+                    slot["n_tracks"] += n_st
+                    slot["k_total"] += k_f
+                    slot["n_total"] += n_f
+                    slot["n_selected"] += int(sel_r.sum())
+                    slot["fixed_errors"] += fixed_r
+                    slot["introduced_errors"] += intro_r
+                    slot["net_correct_gain"] += net_r
+                    slot["n_selected_g0"] += int(sel_g0.sum())
+                    slot["fixed_g0"] += fixed_g0
+                    slot["intro_g0"] += intro_g0
+                    slot["net_gain_g0"] += net_g0
+
+                if sum_n_check != n_f or sum_sel_check != k_f or sum_net_check != int(gain[m_r].sum()):
+                    raise AssertionError(
+                        f"Strata sum mismatch in seed={s_val}, fold={grp_int}, router={r_key}"
+                    )
+
+        for r_key in active_routers:
+            for st_key, st_label in strata_order:
+                slot = fold_accum[(r_key, st_key)]
+                n_st = max(1, slot["n_tracks"])
+                n_tot = max(1, slot["n_total"])
+                k_tot = max(1, slot["k_total"])
+                net_diff_g0 = slot["net_correct_gain"] - slot["net_gain_g0"]
+                by_seed_rows.append({
+                    "seed": int(s_val),
+                    "size_col": str(size_col),
+                    "condition": str(condition),
+                    "budget": float(budget),
+                    "router": str(r_key),
+                    "router_label": PROPOSAL_DISPLAY_LABELS.get(r_key, r_key),
+                    "stratum": st_key,
+                    "stratum_label": st_label,
+                    "n_tracks": int(slot["n_tracks"]),
+                    "k_total": int(slot["k_total"]),
+                    "n_selected": int(slot["n_selected"]),
+                    "share_of_budget_pct": 100.0 * float(slot["n_selected"]) / float(k_tot),
+                    "stratum_defer_rate_pct": 100.0 * float(slot["n_selected"]) / float(n_st),
+                    "fixed_errors": int(slot["fixed_errors"]),
+                    "introduced_errors": int(slot["introduced_errors"]),
+                    "net_correct_gain": int(slot["net_correct_gain"]),
+                    "n_selected_g0": int(slot["n_selected_g0"]),
+                    "delta_selected_vs_g0": int(slot["n_selected"] - slot["n_selected_g0"]),
+                    "net_gain_g0": int(slot["net_gain_g0"]),
+                    "net_diff_vs_g0": int(net_diff_g0),
+                    "diff_vs_g0_stratum_pp": 100.0 * float(net_diff_g0) / float(n_st),
+                    "diff_vs_g0_total_pp": 100.0 * float(net_diff_g0) / float(n_tot),
+                    "analysis_role": "exploratory_post_review",
+                })
+
+    by_seed_df = pd.DataFrame(by_seed_rows)
+    summary_rows = []
+    for r_key in active_routers:
+        for st_key, st_label in strata_order:
+            sub = by_seed_df[(by_seed_df["router"] == r_key) & (by_seed_df["stratum"] == st_key)].sort_values("seed")
+            if sub.empty:
+                continue
+            sel_arr = sub["n_selected"].to_numpy(dtype=np.float64)
+            dsel_arr = sub["delta_selected_vs_g0"].to_numpy(dtype=np.float64)
+            fix_arr = sub["fixed_errors"].to_numpy(dtype=np.float64)
+            int_arr = sub["introduced_errors"].to_numpy(dtype=np.float64)
+            net_arr = sub["net_correct_gain"].to_numpy(dtype=np.float64)
+            diff_g0_arr = sub["net_diff_vs_g0"].to_numpy(dtype=np.float64)
+            diff_pp_arr = sub["diff_vs_g0_total_pp"].to_numpy(dtype=np.float64)
+            summary_rows.append({
+                "size_col": str(size_col),
+                "condition": str(condition),
+                "budget": float(budget),
+                "router": str(r_key),
+                "router_label": PROPOSAL_DISPLAY_LABELS.get(r_key, r_key),
+                "stratum": st_key,
+                "stratum_label": st_label,
+                "n_tracks": int(sub["n_tracks"].iloc[0]),
+                "n_seeds": int(len(sub)),
+                "mean_selected": float(np.mean(sel_arr)),
+                "mean_selected_g0": float(sub["n_selected_g0"].mean()),
+                "mean_delta_selected_vs_g0": float(np.mean(dsel_arr)),
+                "mean_fixed_errors": float(np.mean(fix_arr)),
+                "mean_introduced_errors": float(np.mean(int_arr)),
+                "mean_net_gain": float(np.mean(net_arr)),
+                "mean_net_diff_vs_g0": float(np.mean(diff_g0_arr)),
+                "sd_net_diff_vs_g0": float(np.std(diff_g0_arr, ddof=1)) if len(diff_g0_arr) > 1 else 0.0,
+                "min_net_diff_vs_g0": float(np.min(diff_g0_arr)),
+                "max_net_diff_vs_g0": float(np.max(diff_g0_arr)),
+                "mean_diff_vs_g0_total_pp": float(np.mean(diff_pp_arr)),
+                "analysis_role": "exploratory_post_review",
+            })
+    return by_seed_df, pd.DataFrame(summary_rows), thresholds_df
+
+
+def evaluate_lighting_subgroups(
+    oof_all_df: pd.DataFrame,
+    budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    router_keys=("confidence", "margin", "g0", "g1_roi", "ridge_crop", "ridge_roi_only"),
+    group_col: str = "fold",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Evaluate fixed-budget top-k accuracy and Oracle gaps separately by natural lighting (day vs night)."""
+    from .routers import PROPOSAL_DISPLAY_LABELS
+
+    if oof_all_df.empty or "lighting_condition" not in oof_all_df.columns:
+        return pd.DataFrame(), pd.DataFrame()
+    work = oof_all_df[
+        (oof_all_df["condition"].astype(str) == str(condition))
+        & oof_all_df["lighting_condition"].notna()
+    ].copy()
+    if work.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    if "seed" not in work.columns:
+        work["seed"] = 0
+    if group_col not in work.columns:
+        work[group_col] = 0
+
+    keys = tuple(router_keys)
+    by_seed_rows = []
+    for light_val, light_df in work.groupby("lighting_condition", sort=True):
+        fixed_l = evaluate_multiseed_fixed_budget(
+            light_df, budgets=(float(budget),), router_keys=keys, group_col=group_col
+        )
+        if fixed_l.empty:
+            continue
+        for s_val, s_grp in fixed_l.groupby("seed", sort=True):
+            # Pool across folds by track count for this (seed, lighting_condition).
+            n_tot = int(s_grp[s_grp["router"] == keys[0]]["n_tracks"].sum())
+            if n_tot <= 0:
+                continue
+            oracle_sub = s_grp[s_grp["router"] == "oracle"]
+            oracle_acc = float((oracle_sub["accuracy"] * oracle_sub["n_tracks"]).sum()) / float(n_tot)
+            f0_acc = float((oracle_sub["f0_accuracy"] * oracle_sub["n_tracks"]).sum()) / float(n_tot)
+            ab_acc = float((oracle_sub["always_both_accuracy"] * oracle_sub["n_tracks"]).sum()) / float(n_tot)
+
+            net_by_r = {
+                str(r): float(r_grp["net_correct_gain"].sum())
+                for r, r_grp in s_grp.groupby("router", sort=False)
+            }
+            for r_key, r_grp in s_grp.groupby("router", sort=False):
+                acc_r = float((r_grp["accuracy"] * r_grp["n_tracks"]).sum()) / float(n_tot)
+                net_r = float(r_grp["net_correct_gain"].sum())
+                by_seed_rows.append({
+                    "seed": int(s_val),
+                    "lighting_condition": str(light_val),
+                    "condition": str(condition),
+                    "budget": float(budget),
+                    "router": str(r_key),
+                    "label": PROPOSAL_DISPLAY_LABELS.get(str(r_key), str(r_key)),
+                    "n_tracks": int(n_tot),
+                    "k_total": int(r_grp["k"].sum()),
+                    "accuracy_pct": 100.0 * acc_r,
+                    "f0_accuracy_pct": 100.0 * f0_acc,
+                    "always_both_accuracy_pct": 100.0 * ab_acc,
+                    "oracle_accuracy_pct": 100.0 * oracle_acc,
+                    "oracle_gap_pp": 100.0 * (oracle_acc - acc_r),
+                    "fixed_errors": float(r_grp["fixed_errors"].sum()),
+                    "introduced_errors": float(r_grp["introduced_errors"].sum()),
+                    "net_correct_gain": net_r,
+                    "roi_minus_margin_pp": (
+                        100.0 * (net_by_r["g1_roi"] - net_by_r["margin"]) / float(n_tot)
+                        if "g1_roi" in net_by_r and "margin" in net_by_r else np.nan
+                    ),
+                    "roi_minus_g0_pp": (
+                        100.0 * (net_by_r["g1_roi"] - net_by_r["g0"]) / float(n_tot)
+                        if "g1_roi" in net_by_r and "g0" in net_by_r else np.nan
+                    ),
+                })
+
+    by_seed_df = pd.DataFrame(by_seed_rows)
+    if by_seed_df.empty:
+        return by_seed_df, pd.DataFrame()
+
+    summary_rows = []
+    for (light_val, r_key), grp in by_seed_df.groupby(["lighting_condition", "router"], sort=False):
+        accs = grp["accuracy_pct"].to_numpy(dtype=np.float64)
+        gaps = grp["oracle_gap_pp"].to_numpy(dtype=np.float64)
+        nets = grp["net_correct_gain"].to_numpy(dtype=np.float64)
+        summary_rows.append({
+            "lighting_condition": str(light_val),
+            "condition": str(condition),
+            "budget": float(budget),
+            "router": str(r_key),
+            "label": str(grp["label"].iloc[0]),
+            "n_tracks_per_seed": int(grp["n_tracks"].iloc[0]),
+            "k_per_seed": int(grp["k_total"].iloc[0]),
+            "n_seeds": int(len(grp)),
+            "mean_acc_pct": float(np.mean(accs)),
+            "sd_acc_pct": float(np.std(accs, ddof=1)) if len(accs) > 1 else 0.0,
+            "mean_f0_acc_pct": float(grp["f0_accuracy_pct"].mean()),
+            "mean_always_both_acc_pct": float(grp["always_both_accuracy_pct"].mean()),
+            "mean_oracle_acc_pct": float(grp["oracle_accuracy_pct"].mean()),
+            "mean_oracle_gap_pp": float(np.mean(gaps)),
+            "mean_net_gain": float(np.mean(nets)),
+            "mean_roi_minus_margin_pp": float(grp["roi_minus_margin_pp"].mean()),
+            "mean_roi_minus_g0_pp": float(grp["roi_minus_g0_pp"].mean()),
+        })
+    return by_seed_df, pd.DataFrame(summary_rows)
+
+
+def evaluate_day_to_night_transfer(
+    dev_fit_all_df: pd.DataFrame,
+    cal_all_df: pd.DataFrame,
+    oof_all_df: pd.DataFrame,
+    cfg: dict,
+    budget: float = PRIMARY_BUDGET,
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Train & calibrate routers strictly on day clips, then evaluate on day vs night test tracks."""
+    from .policies import build_proposal_online_rules, offline_outcomes
+    from .routers import PROPOSAL_DISPLAY_LABELS, fit_proposal_routers
+
+    req_dfs = (dev_fit_all_df, cal_all_df, oof_all_df)
+    if any(df.empty or "lighting_condition" not in df.columns for df in req_dfs):
+        return pd.DataFrame()
+
+    fit_sub = dev_fit_all_df[dev_fit_all_df["condition"].astype(str) == "clean_clean"].copy()
+    cal_sub = cal_all_df[cal_all_df["condition"].astype(str) == "clean_clean"].copy()
+    oof_sub = oof_all_df[oof_all_df["condition"].astype(str) == str(condition)].copy()
+    if fit_sub.empty or cal_sub.empty or oof_sub.empty:
+        return pd.DataFrame()
+
+    for df in (fit_sub, cal_sub, oof_sub):
+        if "seed" not in df.columns:
+            df["seed"] = 17
+        if group_col not in df.columns:
+            df[group_col] = 0
+
+    seeds = sorted(int(s) for s in set(fit_sub["seed"].unique()) & set(cal_sub["seed"].unique()) & set(oof_sub["seed"].unique()))
+    routers = ("confidence", "margin", "g0", "g1_roi")
+    p_cfg = cfg.get("proposal", cfg)
+    cfg_b = {**cfg, "defer_budget": float(budget), "proposal": {**p_cfg, "defer_budget": float(budget)}}
+
+    per_seed_rows = []
+    for s_val in seeds:
+        f_s = fit_sub[fit_sub["seed"] == s_val]
+        c_s = cal_sub[cal_sub["seed"] == s_val]
+        o_s = oof_sub[oof_sub["seed"] == s_val]
+        folds = sorted(int(f) for f in o_s[group_col].unique())
+
+        accum: dict[tuple[str, str, str], dict] = {}
+        for f_id in folds:
+            fit_day = f_s[(f_s[group_col] == f_id) & (f_s["lighting_condition"].astype(str) == "day")].reset_index(drop=True)
+            cal_day = c_s[(c_s[group_col] == f_id) & (c_s["lighting_condition"].astype(str) == "day")].reset_index(drop=True)
+            if len(fit_day) < 4 or len(cal_day) < 2:
+                continue
+
+            bundle, _ = fit_proposal_routers(fit_day, cal_day, cfg_b, fold=f_id, seed=s_val)
+            cal_scores = bundle.score_frame0(cal_day)
+            cal_scored = cal_day.copy()
+            for r_k, arr in cal_scores.items():
+                cal_scored[f"score_{r_k}"] = arr
+            rules = build_proposal_online_rules(cal_scored, cfg_b, router_keys=routers)
+            rule_map = {r.base_router(): r for r in rules if r.base_router() in routers}
+
+            for light_val in sorted(o_s["lighting_condition"].astype(str).unique()):
+                blk = o_s[(o_s[group_col] == f_id) & (o_s["lighting_condition"].astype(str) == light_val)].reset_index(drop=True)
+                if blk.empty:
+                    continue
+                n_b = len(blk)
+                k_b = budget_k(n_b, float(budget))
+                ids = blk["track_id"].to_numpy()
+                tk = _tie_keys_from_df(blk)
+                y = blk["class_id"].to_numpy(dtype=np.int64)
+                p0_ok = (blk["p0"].to_numpy(dtype=np.int64) == y).astype(np.int64)
+                pf_ok = (blk["pf"].to_numpy(dtype=np.int64) == y).astype(np.int64)
+                sc_map = bundle.score_frame0(blk)
+                blk_sc = blk.copy()
+                for r_k, arr in sc_map.items():
+                    blk_sc[f"score_{r_k}"] = arr
+
+                for r_k in routers:
+                    # 1. Fixed top-k quota inside test lighting block
+                    m_topk = select_topk_mask(sc_map[r_k], ids, k_b, tie_keys=tk)
+                    ok_topk = np.where(m_topk, pf_ok, p0_ok)
+                    slot1 = accum.setdefault(("fixed_topk", light_val, r_k), {
+                        "n": 0, "ok": 0, "f0_ok": 0, "ab_ok": 0, "defers": 0, "net": 0,
+                    })
+                    slot1["n"] += n_b
+                    slot1["ok"] += int(ok_topk.sum())
+                    slot1["f0_ok"] += int(p0_ok.sum())
+                    slot1["ab_ok"] += int(pf_ok.sum())
+                    slot1["defers"] += int(m_topk.sum())
+                    slot1["net"] += int(ok_topk.sum() - p0_ok.sum())
+
+                    # 2. Day-calibrated scalar threshold transfer
+                    _, m_thr, pred_thr = offline_outcomes(rule_map[r_k], blk_sc, bundle, seed=s_val)
+                    ok_thr = (pred_thr == y).astype(np.int64)
+                    slot2 = accum.setdefault(("day_calibrated_threshold", light_val, r_k), {
+                        "n": 0, "ok": 0, "f0_ok": 0, "ab_ok": 0, "defers": 0, "net": 0,
+                    })
+                    slot2["n"] += n_b
+                    slot2["ok"] += int(ok_thr.sum())
+                    slot2["f0_ok"] += int(p0_ok.sum())
+                    slot2["ab_ok"] += int(pf_ok.sum())
+                    slot2["defers"] += int(m_thr.sum())
+                    slot2["net"] += int(ok_thr.sum() - p0_ok.sum())
+
+        for (regime, light_val, r_k), sl in accum.items():
+            n_tot = max(1, sl["n"])
+            per_seed_rows.append({
+                "seed": int(s_val),
+                "eval_regime": regime,
+                "train_lighting": "day",
+                "test_lighting": light_val,
+                "condition": str(condition),
+                "router": r_k,
+                "label": PROPOSAL_DISPLAY_LABELS.get(r_k, r_k),
+                "n_tracks": int(sl["n"]),
+                "acc_pct": 100.0 * float(sl["ok"]) / float(n_tot),
+                "f0_acc_pct": 100.0 * float(sl["f0_ok"]) / float(n_tot),
+                "always_both_acc_pct": 100.0 * float(sl["ab_ok"]) / float(n_tot),
+                "defer_rate_pct": 100.0 * float(sl["defers"]) / float(n_tot),
+                "net_correct_gain": int(sl["net"]),
+            })
+
+    per_seed_df = pd.DataFrame(per_seed_rows)
+    if per_seed_df.empty:
+        return per_seed_df
+
+    out_rows = []
+    for (regime, light_val, r_k), grp in per_seed_df.groupby(["eval_regime", "test_lighting", "router"], sort=False):
+        accs = grp["acc_pct"].to_numpy(dtype=np.float64)
+        out_rows.append({
+            "eval_regime": regime,
+            "train_lighting": "day",
+            "test_lighting": light_val,
+            "condition": str(condition),
+            "router": r_k,
+            "label": str(grp["label"].iloc[0]),
+            "n_tracks_per_seed": int(grp["n_tracks"].iloc[0]),
+            "n_seeds": int(len(grp)),
+            "mean_acc_pct": float(np.mean(accs)),
+            "sd_acc_pct": float(np.std(accs, ddof=1)) if len(accs) > 1 else 0.0,
+            "mean_f0_acc_pct": float(grp["f0_acc_pct"].mean()),
+            "mean_always_both_acc_pct": float(grp["always_both_acc_pct"].mean()),
+            "mean_defer_rate_pct": float(grp["defer_rate_pct"].mean()),
+            "mean_net_gain": float(grp["net_correct_gain"].mean()),
+        })
+    return pd.DataFrame(out_rows)
+
+
+def evaluate_rq2_by_lighting(
+    oof_df: pd.DataFrame,
+    condition_pairs=(("clean_clean", "clean_blur"), ("blur_clean", "blur_blur")),
+    router_keys=("confidence", "margin", "g0", "g1_roi"),
+    budget: float = PRIMARY_BUDGET,
+    group_col: str = "fold",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run RQ2 Dual-Oracle per lighting subset and compare real day/night vs synthetic shifts."""
+    if oof_df.empty or "lighting_condition" not in oof_df.columns:
+        return pd.DataFrame(), pd.DataFrame()
+
+    dual_parts = []
+    for light_val, l_df in oof_df.groupby("lighting_condition", sort=True):
+        present = set(l_df["condition"].astype(str))
+        valid_pairs = [(a, b) for a, b in condition_pairs if a in present and b in present]
+        if not valid_pairs:
+            continue
+        # Keep only folds that have rows for both conditions in each pair.
+        try:
+            pooled_l, _ = evaluate_rq2_dual_oracle(
+                l_df, condition_pairs=valid_pairs, router_keys=router_keys, budget=budget, group_col=group_col
+            )
+            if not pooled_l.empty:
+                pooled_l["lighting_condition"] = str(light_val)
+                dual_parts.append(pooled_l)
+        except ValueError:
+            continue
+
+    dual_df = pd.concat(dual_parts, ignore_index=True) if dual_parts else pd.DataFrame()
+
+    # Single-condition Oracle vs router comparison across real lighting and synthetic shifts.
+    comp_rows = []
+    work = oof_df.copy()
+    if group_col not in work.columns:
+        work[group_col] = 0
+    for (cond_val, light_val), blk in work.groupby(["condition", "lighting_condition"], sort=True):
+        eval_res = evaluate_proposal_fixed_budget(
+            blk, budgets=(float(budget),), router_keys=router_keys, group_col=group_col
+        )
+        if eval_res.empty:
+            continue
+        n_tot = int(eval_res[eval_res["router"] == "oracle"]["n_tracks"].sum())
+        if n_tot <= 0:
+            continue
+        o_sub = eval_res[eval_res["router"] == "oracle"]
+        o_acc = 100.0 * float((o_sub["accuracy"] * o_sub["n_tracks"]).sum()) / float(n_tot)
+        f0_acc = 100.0 * float((o_sub["f0_accuracy"] * o_sub["n_tracks"]).sum()) / float(n_tot)
+        ab_acc = 100.0 * float((o_sub["always_both_accuracy"] * o_sub["n_tracks"]).sum()) / float(n_tot)
+        for r_k in router_keys:
+            r_sub = eval_res[eval_res["router"] == r_k]
+            r_acc = 100.0 * float((r_sub["accuracy"] * r_sub["n_tracks"]).sum()) / float(n_tot)
+            comp_rows.append({
+                "condition": str(cond_val),
+                "lighting_condition": str(light_val),
+                "degradation_source": "real_lighting" if str(cond_val) == "clean_clean" else "synthetic_plus_lighting",
+                "router": str(r_k),
+                "n_tracks": n_tot,
+                "k_total": int(r_sub["k"].sum()),
+                "f0_acc_pct": f0_acc,
+                "always_both_acc_pct": ab_acc,
+                "router_acc_pct": r_acc,
+                "oracle_acc_pct": o_acc,
+                "oracle_gap_pp": o_acc - r_acc,
+                "router_gain_pp": r_acc - f0_acc,
+                "oracle_gain_pp": o_acc - f0_acc,
+            })
+
+    return dual_df, pd.DataFrame(comp_rows)

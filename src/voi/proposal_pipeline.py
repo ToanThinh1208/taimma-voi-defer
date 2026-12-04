@@ -31,11 +31,13 @@ from .data import (
     _build_inventory_outputs,
     anonymous_tie_key,
     build_proposal_manifest,
+    compare_pilot_ids_with_legacy_seed,
     dataset_root,
     digest,
     file_hash,
     identify_pilot_tracks,
     inventory_tracks,
+    load_and_verify_locked_proposal_manifest,
     manifest as legacy_manifest,
     read_manifest_csv,
     roi_crop_correlation,
@@ -45,29 +47,55 @@ from .fixed_budget import (
     _clean_int_or_float,
     budget_k,
     build_budget_sensitivity_contrasts,
+    build_multiseed_contrasts,
     build_router_pair_overlap_table,
     build_rq1_fold_contrasts,
     compare_router_pair_fixed_budget,
+    evaluate_day_to_night_transfer,
+    evaluate_lighting_subgroups,
+    evaluate_multiseed_fixed_budget,
     evaluate_proposal_fixed_budget,
+    evaluate_roi_size_stratification,
+    evaluate_rq2_by_lighting,
     evaluate_rq2_dual_oracle,
+    format_table5_overlap_display,
     select_topk_mask,
     verify_proposal_invariants,
 )
+from .lisa import (
+    create_synthetic_lisa_light_dataset,
+    create_synthetic_lisa_sign_dataset,
+    dataset_data_sha,
+    resolve_dataset_root,
+    scan_lisa_light_tracks_pre_dedup,
+    scan_lisa_sign_tracks_pre_dedup,
+)
 from .policies import Rule, build_proposal_online_rules, offline_outcomes
 from .report import (
+    build_early_exit_tradeoff_curve,
     build_proposal_table1_data_split,
     build_proposal_table2_clean_accuracy,
+    build_rq3_horizon_tradeoff_table,
+    compute_paired_disagreement_power,
+    paired_lighting_bootstrap,
+    paired_multiseed_oof_bootstrap,
     paired_oof_bootstrap,
     paired_rq2_oracle_bootstrap,
+    plot_early_exit_tradeoff_curve,
+    plot_lighting_day_vs_night,
     plot_proposal_figure1_dual_oracle,
     plot_proposal_figure2_timely_accuracy,
+    plot_proposal_figure_seed_stability,
+    summarize_rq3_by_lighting,
     summarize_rq3_online,
     write_proposal_summary,
     write_table,
 )
 from .routers import (
     PROPOSAL_ALL_ROUTERS,
+    PROPOSAL_CORE_ROUTERS,
     PROPOSAL_DISPLAY_LABELS,
+    PROPOSAL_INTERACTION_ROUTERS,
     ProposalRouterBundle,
     compute_fusion_targets,
     extract_frame0_features,
@@ -98,6 +126,7 @@ def make_proposal_config(
     smoke_data_mode: str = "synthetic",
     allow_unverified_pilot: bool = False,
     reconstruct_pilot_from_legacy_seed: bool = False,
+    train_seeds: list[int] | None = None,
 ) -> dict:
     """Build locked configuration for proposal execution in smoke_test or full mode."""
     if run_mode not in {"smoke_test", "full"}:
@@ -108,24 +137,43 @@ def make_proposal_config(
     raw = yaml.safe_load(Path(base_config_path).read_text(encoding="utf-8"))
     cfg = copy.deepcopy(raw)
     p = copy.deepcopy(cfg.get("proposal", {}))
+    dataset = str(cfg.get("dataset", p.get("dataset", "gtsrb"))).lower()
+    display_defaults = {
+        "gtsrb": "GTSRB",
+        "lisa_sign": "LISA Traffic Sign",
+        "lisa_light": "LISA Traffic Light",
+    }
+    p.setdefault("dataset", dataset)
+    p.setdefault("dataset_display_name", display_defaults.get(dataset, dataset))
+    p.setdefault("require_pilot_exclusion", dataset == "gtsrb")
+    p.setdefault("repo_url", "https://github.com/ToanThinh1208/taimma-voi-defer")
     p.setdefault("historical_commit_sha", HISTORICAL_COMMIT_SHA)
     p.setdefault("baseline_git_sha", "e357f23906ac1623b1a6ab7634814ee2534a0747")
     p.setdefault("outer_folds", 3)
+    p.setdefault("split_seed", int(p.get("primary_seed", cfg.get("split_seed", 17))))
     p.setdefault("primary_seed", 17)
+    p.setdefault("train_seeds", [17, 29, 42, 53, 71])
+    p.setdefault("train_seeds_smoke", [17, 29])
     p.setdefault("tie_break_seed", 202604)
+    p.setdefault("bootstrap_seed", int(p.get("primary_seed", 17)))
+    p.setdefault("rq3_online_seeds", [int(p.get("primary_seed", 17))])
     p.setdefault("inner_backbone_fraction", 0.70)
     p.setdefault("inner_dev_fit_fraction", 0.15)
     p.setdefault("inner_dev_cal_fraction", 0.15)
     p.setdefault("train_val_fraction", 0.15)
-    p.setdefault("expected_pilot_count", 261)
+    p.setdefault("expected_pilot_count", 261 if dataset == "gtsrb" else 0)
     p.setdefault("primary_fusion", "mean")
     p.setdefault("defer_budget", 0.10)
     p.setdefault("clean_sensitivity_budgets", [0.05, 0.10, 0.25])
+    p.setdefault("early_exit_curve_budgets", [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.0])
     p.setdefault("alpha_grid", [0.1, 1.0, 10.0, 100.0])
     p.setdefault("alpha_tie_rule", "smallest_alpha")
     p.setdefault("bootstrap_samples_full", 10000)
     p.setdefault("bootstrap_samples_smoke", 100)
     p.setdefault("practical_margin_pp", 1.0)
+    p.setdefault("power_target_pp", 1.0)
+    p.setdefault("power_sim_draws_full", 5000)
+    p.setdefault("power_sim_draws_smoke", 400)
     p.setdefault("dev_conditions", {"clean_clean": ["clean", "clean"]})
     p.setdefault("eval_conditions_full", {
         "clean_clean": ["clean", "clean"],
@@ -144,20 +192,38 @@ def make_proposal_config(
     p.setdefault("rq3_online_routers", ["confidence", "margin", "g0", "g1_roi"])
     p.setdefault("budget_hours", 10.0)
 
+    primary_seed = int(p["primary_seed"])
+    if train_seeds is not None:
+        raw_seeds = [int(s) for s in train_seeds]
+    elif run_mode == "smoke_test":
+        raw_seeds = [int(s) for s in p["train_seeds_smoke"]]
+    else:
+        raw_seeds = [int(s) for s in p["train_seeds"]]
+    active_seeds = list(dict.fromkeys(raw_seeds))
+    if not active_seeds:
+        active_seeds = [primary_seed]
+    if primary_seed in active_seeds and active_seeds[0] != primary_seed:
+        active_seeds = [primary_seed, *[s for s in active_seeds if s != primary_seed]]
+
     p["run_mode"] = run_mode
     p["smoke_data_mode"] = smoke_data_mode
     p["allow_unverified_pilot"] = bool(allow_unverified_pilot)
     p["reconstruct_pilot_from_legacy_seed"] = bool(reconstruct_pilot_from_legacy_seed)
+    p["active_train_seeds"] = active_seeds
     p["bootstrap_samples"] = int(p["bootstrap_samples_smoke"] if run_mode == "smoke_test" else p["bootstrap_samples_full"])
+    p["power_sim_draws"] = int(p["power_sim_draws_smoke"] if run_mode == "smoke_test" else p["power_sim_draws_full"])
     p["eval_conditions"] = dict(p["eval_conditions_smoke"] if run_mode == "smoke_test" else p["eval_conditions_full"])
 
     cfg["proposal"] = p
+    cfg["dataset"] = dataset
+    cfg["num_classes"] = int(cfg.get("num_classes", 43))
     cfg["run_mode"] = run_mode
     cfg["primary_fusion"] = str(p["primary_fusion"])
     cfg["fusion"] = "mean_logits"
     cfg["defer_budget"] = float(p["defer_budget"])
     cfg["alpha_grid"] = [float(a) for a in p["alpha_grid"]]
-    cfg["seeds"] = [int(p["primary_seed"])]
+    cfg["seeds"] = active_seeds
+    cfg["split_seed"] = int(p["split_seed"])
     cfg["bootstrap_samples"] = int(p["bootstrap_samples"])
     if run_mode == "smoke_test":
         cfg["epochs"] = min(int(cfg.get("epochs", 100)), 2)
@@ -290,6 +356,10 @@ def stage0_setup_and_provenance(
     allow_unverified_pilot: bool = False,
     reconstruct_pilot_from_legacy_seed: bool = False,
     device_str: str | None = None,
+    train_seeds: list[int] | None = None,
+    locked_manifest_path=None,
+    reuse_seed17_dir=None,
+    enforce_seed17_regression: bool | None = None,
 ) -> dict:
     """Stage 0: resolve config, data root, output dir, SHA provenance, and determinism."""
     cfg = make_proposal_config(
@@ -298,6 +368,7 @@ def stage0_setup_and_provenance(
         smoke_data_mode=smoke_data_mode,
         allow_unverified_pilot=allow_unverified_pilot,
         reconstruct_pilot_from_legacy_seed=reconstruct_pilot_from_legacy_seed,
+        train_seeds=train_seeds,
     )
     if out_dir is None:
         default_name = "results_proposal" if run_mode == "full" else "results_proposal_smoke"
@@ -313,15 +384,30 @@ def stage0_setup_and_provenance(
         if cand.is_file():
             resolved_pilot_manifest = cand
 
+    resolved_reuse_seed17 = Path(reuse_seed17_dir).resolve() if reuse_seed17_dir else None
+    resolved_locked_manifest = Path(locked_manifest_path).resolve() if locked_manifest_path else None
+    if resolved_locked_manifest is None and resolved_reuse_seed17 is not None:
+        cand_lock_man = resolved_reuse_seed17 / "manifest.csv"
+        if cand_lock_man.is_file():
+            resolved_locked_manifest = cand_lock_man
+
+    dataset = str(cfg.get("dataset", "gtsrb")).lower()
     if run_mode == "smoke_test" and smoke_data_mode == "synthetic" and data_path is None:
-        synth_info = create_synthetic_proposal_dataset(out_path / "synthetic_data", seed=int(cfg["proposal"]["primary_seed"]))
-        data_root = synth_info["data_root"]
-        if resolved_pilot_manifest is None:
-            resolved_pilot_manifest = synth_info["pilot_manifest_path"]
+        if dataset == "lisa_sign":
+            synth_info = create_synthetic_lisa_sign_dataset(out_path / "synthetic_data", seed=int(cfg["proposal"]["split_seed"]))
+            data_root = synth_info["data_root"]
+        elif dataset == "lisa_light":
+            synth_info = create_synthetic_lisa_light_dataset(out_path / "synthetic_data", seed=int(cfg["proposal"]["split_seed"]))
+            data_root = synth_info["data_root"]
+        else:
+            synth_info = create_synthetic_proposal_dataset(out_path / "synthetic_data", seed=int(cfg["proposal"]["split_seed"]))
+            data_root = synth_info["data_root"]
+            if resolved_pilot_manifest is None:
+                resolved_pilot_manifest = synth_info["pilot_manifest_path"]
     else:
         if data_path is None:
             raise ValueError("data_path is required when smoke_data_mode='dataset' or run_mode='full'")
-        data_root = dataset_root(data_path)
+        data_root = resolve_dataset_root(data_path, dataset=dataset, cfg=cfg)
 
     device = torch.device(device_str or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     torch.set_num_threads(min(2, torch.get_num_threads()))
@@ -336,9 +422,24 @@ def stage0_setup_and_provenance(
     ]
     code_sha = digest([file_hash(p) for p in code_files if Path(p).is_file()])
     config_sha = digest(cfg)
-    data_sha = file_hash(data_root / "Train.csv")
+    data_sha = dataset_data_sha(data_root, dataset=dataset, cfg=cfg)
+
+    repo_url = str(cfg["proposal"].get("repo_url", "https://github.com/ToanThinh1208/taimma-voi-defer")).rstrip("/")
+    commit_url = f"{repo_url}/tree/{current_git_sha}" if current_git_sha != "unknown" else repo_url
+    enforce_reg = (
+        bool(enforce_seed17_regression)
+        if enforce_seed17_regression is not None
+        else bool(
+            dataset == "gtsrb"
+            and run_mode == "full"
+            and (resolved_locked_manifest is not None or resolved_reuse_seed17 is not None)
+        )
+    )
 
     provenance = {
+        "dataset": dataset,
+        "repo_url": repo_url,
+        "commit_url": commit_url,
         "historical_commit_sha": str(cfg["proposal"]["historical_commit_sha"]),
         "baseline_git_sha": str(cfg["proposal"]["baseline_git_sha"]),
         "current_git_sha": current_git_sha,
@@ -347,11 +448,19 @@ def stage0_setup_and_provenance(
         "data_sha": data_sha,
         "run_mode": run_mode,
         "smoke_data_mode": smoke_data_mode,
+        "split_seed": int(cfg["proposal"]["split_seed"]),
+        "primary_seed": int(cfg["proposal"]["primary_seed"]),
+        "train_seeds": [int(s) for s in cfg["proposal"]["active_train_seeds"]],
+        "tie_break_seed": int(cfg["proposal"]["tie_break_seed"]),
+        "bootstrap_seed": int(cfg["proposal"]["bootstrap_seed"]),
         "data_root": str(data_root),
         "out_dir": str(out_path),
         "old_results_dir": str(resolved_old_results) if resolved_old_results else None,
         "pilot_manifest_path": str(resolved_pilot_manifest) if resolved_pilot_manifest else None,
         "pilot_ids_sha_expected": pilot_ids_sha,
+        "locked_manifest_path": str(resolved_locked_manifest) if resolved_locked_manifest else None,
+        "reuse_seed17_dir": str(resolved_reuse_seed17) if resolved_reuse_seed17 else None,
+        "enforce_seed17_regression": enforce_reg,
         "runtime": runtime_metadata(device),
     }
     save_json(out_path / "locked_config.json", _to_builtin(cfg))
@@ -365,6 +474,9 @@ def stage0_setup_and_provenance(
         "old_results_dir": resolved_old_results,
         "pilot_manifest_path": resolved_pilot_manifest,
         "pilot_ids_sha": pilot_ids_sha,
+        "locked_manifest_path": resolved_locked_manifest,
+        "reuse_seed17_dir": resolved_reuse_seed17,
+        "enforce_seed17_regression": enforce_reg,
         "provenance": provenance,
         "code_sha": code_sha,
         "config_sha": config_sha,
@@ -380,17 +492,38 @@ def _clean_env_path(name: str) -> str | None:
     return val
 
 
+def _parse_seed_list_env(raw_val: str | None) -> list[int] | None:
+    if not raw_val or not raw_val.strip():
+        return None
+    return [int(tok.strip()) for tok in raw_val.split(",") if tok.strip()]
+
+
 def setup_notebook_run(
     run_mode: str | None = None,
     repo: Path | str | None = None,
     smoke_data_mode: str | None = None,
     reconstruct_pilot_from_legacy_seed: bool = True,
+    train_seeds: list[int] | None = None,
+    locked_manifest_path=None,
+    reuse_seed17_dir=None,
+    enforce_seed17_regression: bool | None = None,
+    dataset: str | None = None,
 ) -> dict:
-    """One-call setup for Kaggle/local notebook runs (auto-discovers GTSRB and optional old_results)."""
+    """One-call setup for Kaggle/local notebook runs (supports gtsrb, lisa_sign, and lisa_light)."""
     mode = run_mode or os.environ.get("VOI_RUN_MODE", "full")
     smoke_mode = smoke_data_mode or os.environ.get("VOI_SMOKE_DATA_MODE", "synthetic")
+    eff_dataset = str(dataset or os.environ.get("VOI_DATASET", "gtsrb")).lower()
     allow_unverified = os.environ.get("VOI_ALLOW_UNVERIFIED_PILOT", "0") == "1"
     repo_path = Path(repo).resolve() if repo is not None else REPO
+
+    env_seeds = _parse_seed_list_env(os.environ.get("VOI_TRAIN_SEEDS"))
+    eff_seeds = train_seeds if train_seeds is not None else env_seeds
+    eff_locked_manifest = locked_manifest_path or _clean_env_path("VOI_LOCKED_MANIFEST")
+    eff_reuse_seed17 = reuse_seed17_dir or _clean_env_path("VOI_SEED17_RESULTS")
+    env_enforce = os.environ.get("VOI_ENFORCE_SEED17_REGRESSION")
+    eff_enforce = enforce_seed17_regression if enforce_seed17_regression is not None else (
+        None if env_enforce is None or not env_enforce.strip() else (env_enforce.strip() == "1")
+    )
 
     data_env = _clean_env_path("VOI_DATA")
     if data_env:
@@ -400,7 +533,7 @@ def setup_notebook_run(
     else:
         data_arg = None
 
-    if data_arg is None:
+    if data_arg is None or eff_dataset != "gtsrb":
         old_results_env = None
         pilot_manifest_env = None
         pilot_ids_sha_env = None
@@ -430,76 +563,168 @@ def setup_notebook_run(
         if pilot_manifest_env is not None and not Path(pilot_manifest_env).is_file():
             raise FileNotFoundError(f"VOI_PILOT_MANIFEST={pilot_manifest_env!r} not found.")
 
-    default_out = "/kaggle/working/results_proposal" if mode == "full" else "/kaggle/working/results_proposal_smoke"
+    if eff_dataset == "gtsrb":
+        default_out = "/kaggle/working/results_proposal" if mode == "full" else "/kaggle/working/results_proposal_smoke"
+    else:
+        default_out = f"/kaggle/working/results_{eff_dataset}" if mode == "full" else f"/kaggle/working/results_{eff_dataset}_smoke"
     out_arg = _clean_env_path("VOI_PROPOSAL_OUT") or default_out
+    cfg_path = repo_path / f"configs/{eff_dataset}.yaml"
+    if not cfg_path.is_file():
+        cfg_path = repo_path / "configs/gtsrb.yaml"
 
     ctx = stage0_setup_and_provenance(
         run_mode=mode,
         data_path=data_arg,
         out_dir=out_arg,
-        config_path=repo_path / "configs/gtsrb.yaml",
+        config_path=cfg_path,
         smoke_data_mode=smoke_mode,
         old_results_dir=old_results_env,
         pilot_manifest_path=pilot_manifest_env,
         pilot_ids_sha=pilot_ids_sha_env,
         allow_unverified_pilot=allow_unverified,
         reconstruct_pilot_from_legacy_seed=reconstruct_pilot_from_legacy_seed,
+        train_seeds=eff_seeds,
+        locked_manifest_path=eff_locked_manifest,
+        reuse_seed17_dir=eff_reuse_seed17,
+        enforce_seed17_regression=eff_enforce,
     )
     print(
-        f"Mode={ctx['cfg']['run_mode']} | SmokeData={smoke_mode} | Device={ctx['device']} | "
+        f"Dataset={eff_dataset} | Mode={ctx['cfg']['run_mode']} | SmokeData={smoke_mode} | Device={ctx['device']} | "
+        f"SplitSeed={ctx['cfg']['proposal']['split_seed']} | TrainSeeds={ctx['cfg']['proposal']['active_train_seeds']} | "
         f"Out={ctx['out_dir']} | GitSHA={ctx['provenance']['current_git_sha'][:10]} | "
-        f"CodeSHA={ctx['code_sha'][:10]} | DataSHA={ctx['data_sha'][:10]} | "
-        f"OldResults={old_results_env}"
+        f"CodeSHA={ctx['code_sha'][:10]} | DataSHA={ctx['data_sha'][:10]}"
     )
     return ctx
 
 
 def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
-    """Stage 1: inventory Train.csv, exclude verified historical pilot tracks, and lock 3-fold split."""
+    """Stage 1: inventory source CSVs, handle optional GTSRB pilot exclusion, and lock 3-fold manifest & seeds."""
     cfg = ctx["cfg"]
     p_cfg = cfg["proposal"]
     out_dir = Path(ctx["out_dir"])
     data_root = Path(ctx["data_root"])
-    expected_pilot_count = int(p_cfg.get("expected_pilot_count", 261))
-    is_full_strict = (cfg["run_mode"] == "full") and (not bool(p_cfg.get("allow_unverified_pilot", False)))
+    dataset = str(cfg.get("dataset", p_cfg.get("dataset", "gtsrb"))).lower()
+    require_pilot = bool(p_cfg.get("require_pilot_exclusion", dataset == "gtsrb"))
+    expected_pilot_count = int(p_cfg.get("expected_pilot_count", 261 if dataset == "gtsrb" else 0))
+    is_full_strict = (cfg["run_mode"] == "full") and require_pilot and (not bool(p_cfg.get("allow_unverified_pilot", False)))
     allow_seed_recon = bool(p_cfg.get("reconstruct_pilot_from_legacy_seed", False))
 
-    pre_dedup_df, pre_excl_df, scan_meta = scan_tracks_pre_dedup(data_root, cfg)
-    pilot_info = identify_pilot_tracks(
-        data_root,
-        cfg,
-        pilot_manifest_path=ctx.get("pilot_manifest_path"),
-        expected_pilot_sha=ctx.get("pilot_ids_sha"),
-        expected_pilot_count=expected_pilot_count,
-        pre_dedup_df=pre_dedup_df,
-        old_results_dir=ctx.get("old_results_dir"),
-        require_expected_count=is_full_strict,
-        allow_seed_reconstruction=allow_seed_recon,
-    )
-    pilot_ok_for_full = bool(pilot_info["verified"]) or (
-        allow_seed_recon and pilot_info["status"] == "reconstructed_from_legacy_seed"
-    )
-    if is_full_strict and (
-        not pilot_ok_for_full
-        or pilot_info["n_pilot"] != expected_pilot_count
-        or not pilot_info["matches_expected_count"]
-    ):
-        raise ValueError(
-            f"Full mode requires verified historical pilot exclusion list of exact count {expected_pilot_count} "
-            "anchored by --pilot-ids-sha (VOI_PILOT_IDS_SHA) or a verified --old-results (VOI_OLD_RESULTS) "
-            f"directory with provenance.json; got verified={pilot_info['verified']}, "
-            f"status={pilot_info['status']}, n_pilot={pilot_info['n_pilot']}."
+    if dataset == "lisa_sign":
+        pre_dedup_df, pre_excl_df, scan_meta = scan_lisa_sign_tracks_pre_dedup(data_root, cfg)
+    elif dataset == "lisa_light":
+        pre_dedup_df, pre_excl_df, scan_meta = scan_lisa_light_tracks_pre_dedup(data_root, cfg)
+    else:
+        pre_dedup_df, pre_excl_df, scan_meta = scan_tracks_pre_dedup(data_root, cfg)
+
+    num_classes = int(scan_meta.get("num_classes", cfg.get("num_classes", 43)))
+    cfg["num_classes"] = num_classes
+    save_json(out_dir / "locked_config.json", _to_builtin(cfg))
+    if scan_meta.get("class_mapping"):
+        save_json(out_dir / "class_mapping.json", _to_builtin(scan_meta["class_mapping"]))
+
+    if require_pilot:
+        pilot_info = identify_pilot_tracks(
+            data_root,
+            cfg,
+            pilot_manifest_path=ctx.get("pilot_manifest_path"),
+            expected_pilot_sha=ctx.get("pilot_ids_sha"),
+            expected_pilot_count=expected_pilot_count,
+            pre_dedup_df=pre_dedup_df,
+            old_results_dir=ctx.get("old_results_dir"),
+            require_expected_count=is_full_strict,
+            allow_seed_reconstruction=allow_seed_recon,
+        )
+        pilot_ok_for_full = bool(pilot_info["verified"]) or (
+            allow_seed_recon and pilot_info["status"] == "reconstructed_from_legacy_seed"
+        )
+        if is_full_strict and (
+            not pilot_ok_for_full
+            or pilot_info["n_pilot"] != expected_pilot_count
+            or not pilot_info["matches_expected_count"]
+        ):
+            raise ValueError(
+                f"Full mode requires verified historical pilot exclusion list of exact count {expected_pilot_count} "
+                "anchored by --pilot-ids-sha (VOI_PILOT_IDS_SHA) or a verified --old-results (VOI_OLD_RESULTS) "
+                f"directory with provenance.json; got verified={pilot_info['verified']}, "
+                f"status={pilot_info['status']}, n_pilot={pilot_info['n_pilot']}."
+            )
+    else:
+        pilot_info = {
+            "verified": True,
+            "source": "not_applicable_non_gtsrb",
+            "status": "not_applicable_non_gtsrb",
+            "anchor_sources": [],
+            "manifest_path": None,
+            "legacy_split_seed": int(cfg.get("split_seed", 17)),
+            "pilot_ids": [],
+            "pilot_pixel_hashes": [],
+            "pilot_inventory_records": [],
+            "n_pilot": 0,
+            "pilot_ids_sha": None,
+            "matches_expected_count": True,
+            "warning": None,
+        }
+
+    if ctx.get("locked_manifest_path") is not None:
+        manifest_df, all_exclusions_df, rare_df, split_summary = load_and_verify_locked_proposal_manifest(
+            ctx["locked_manifest_path"],
+            pre_dedup_df=pre_dedup_df,
+            pilot_info=pilot_info,
+            cfg=cfg,
+            exclusions_df=pre_excl_df,
+        )
+    else:
+        manifest_df, all_exclusions_df, rare_df, split_summary = build_proposal_manifest(
+            pre_dedup_df,
+            pilot_info,
+            cfg,
+            exclusions_df=pre_excl_df,
+            pre_dedup_df=pre_dedup_df,
         )
 
-    manifest_df, all_exclusions_df, rare_df, split_summary = build_proposal_manifest(
-        pre_dedup_df,
-        pilot_info,
-        cfg,
-        exclusions_df=pre_excl_df,
-        pre_dedup_df=pre_dedup_df,
-    )
+    # Zero-intersection audit between pilot tracks/images and evaluation pool.
+    pilot_set = set(str(t) for t in pilot_info.get("pilot_ids", []))
+    pool_set = set(manifest_df["track_id"].astype(str))
+    track_inter = sorted(pilot_set & pool_set)
+    if track_inter:
+        raise AssertionError(f"Pilot track IDs leaked into pool: {track_inter[:5]}")
+    pilot_pix = set(pilot_info.get("pilot_pixel_hashes", []))
+    pool_pix = set(manifest_df["frame0_pixel_sha"].tolist()) | set(manifest_df["frame15_pixel_sha"].tolist())
+    pix_inter = sorted(pilot_pix & pool_pix)
+    if pix_inter:
+        raise AssertionError(f"Pilot pixel hashes leaked into pool: {pix_inter[:5]}")
+
+    if require_pilot:
+        pilot_diff_df, pilot_cmp_stats = compare_pilot_ids_with_legacy_seed(data_root, cfg, pilot_info)
+        pilot_audit = {
+            **pilot_cmp_stats,
+            "pool_n": int(len(manifest_df)),
+            "pool_pilot_track_intersection": 0,
+            "pool_pilot_pixel_hash_intersection": 0,
+            "status_note": (
+                "reconstructed_from_legacy_seed: deterministic reconstruction from legacy split_seed without external historical manifest."
+                if pilot_info.get("status") == "reconstructed_from_legacy_seed"
+                else f"source={pilot_info.get('source')}, verified={pilot_info.get('verified')}"
+            ),
+        }
+        save_json(out_dir / "pilot_audit.json", _to_builtin(pilot_audit))
+        if not pilot_diff_df.empty or pilot_info.get("source") == "historical_manifest":
+            write_table(pilot_diff_df, out_dir / "pilot_id_diff.csv")
+    else:
+        pilot_audit = {
+            "dataset": dataset,
+            "pilot_source": "not_applicable_non_gtsrb",
+            "pilot_status": "not_applicable_non_gtsrb",
+            "n_active_pilot": 0,
+            "pool_n": int(len(manifest_df)),
+            "pool_pilot_track_intersection": 0,
+            "pool_pilot_pixel_hash_intersection": 0,
+            "status_note": f"not_applicable_non_gtsrb ({dataset})",
+        }
+        save_json(out_dir / "pilot_audit.json", _to_builtin(pilot_audit))
+
     # Build inventory summary & per-class counts consistently after pilot-first deduplication.
-    pilot_rows_in_inv = pre_dedup_df[pre_dedup_df["track_id"].astype(str).isin(set(pilot_info.get("pilot_ids", [])))]
+    pilot_rows_in_inv = pre_dedup_df[pre_dedup_df["track_id"].astype(str).isin(pilot_set)]
     valid_after_pilot_dedup = pd.concat(
         [pilot_rows_in_inv, manifest_df[pre_dedup_df.columns]], ignore_index=True
     ).drop_duplicates(subset=["track_id"])
@@ -508,10 +733,16 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
     )
     pool_cls_counts = manifest_df.groupby("class_id")["track_id"].nunique().to_dict() if not manifest_df.empty else {}
     class_counts_df["pool_tracks"] = class_counts_df["class_id"].map(lambda c: int(pool_cls_counts.get(int(c), 0)))
+    if scan_meta.get("class_mapping"):
+        cmap = scan_meta["class_mapping"]
+        class_counts_df["class_name"] = class_counts_df["class_id"].map(lambda c: cmap.get(str(int(c)), str(c)))
     inv_summary.update(split_summary)
+    inv_summary["dataset"] = dataset
+    inv_summary["num_classes"] = num_classes
     inv_summary["pilot_info"] = {
         k: v for k, v in pilot_info.items() if k not in ("pilot_ids", "pilot_pixel_hashes", "pilot_inventory_records")
     }
+    inv_summary["pilot_audit"] = pilot_audit
 
     write_table(manifest_df, out_dir / "manifest.csv")
     write_table(all_exclusions_df, out_dir / "inventory_exclusions.csv")
@@ -519,11 +750,14 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
     write_table(rare_df, out_dir / "rare_class_exceptions.csv")
     pilot_audit_recs = pilot_info.get("pilot_inventory_records") or []
     if pilot_audit_recs:
-        pd.DataFrame(pilot_audit_recs).to_csv(out_dir / "pilot_excluded_ids.csv", index=False)
+        pilot_excl_df = pd.DataFrame(pilot_audit_recs)
     else:
-        pd.DataFrame({"track_id": pilot_info.get("pilot_ids", [])}).to_csv(
-            out_dir / "pilot_excluded_ids.csv", index=False
-        )
+        pilot_excl_df = pd.DataFrame({"track_id": pilot_info.get("pilot_ids", [])})
+    pilot_excl_df["pilot_ids_sha"] = pilot_info.get("pilot_ids_sha")
+    pilot_excl_df["pilot_status"] = pilot_info.get("status")
+    pilot_excl_df["pilot_source"] = pilot_info.get("source")
+    pilot_excl_df["legacy_split_seed"] = int(pilot_info.get("legacy_split_seed", cfg.get("split_seed", 17)))
+    pilot_excl_df.to_csv(out_dir / "pilot_excluded_ids.csv", index=False)
     save_json(out_dir / "inventory_summary.json", _to_builtin(inv_summary))
 
     manifest_sha = digest(manifest_df.to_dict("records"))
@@ -531,19 +765,25 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
         manifest_df[["track_id", "tie_break_key"]].sort_values("track_id").to_dict("records")
     )
     lock_payload = _to_builtin({
+        "dataset": dataset,
+        "num_classes": num_classes,
         "run_mode": cfg["run_mode"],
         "historical_commit_sha": p_cfg["historical_commit_sha"],
         "code_sha": ctx["code_sha"],
         "config_sha": ctx["config_sha"],
         "data_sha": ctx["data_sha"],
         "manifest_sha": manifest_sha,
+        "manifest_source": split_summary.get("manifest_source", "generated_from_split_seed"),
         "tie_map_sha": tie_map_sha,
         "pilot_ids_sha": pilot_info.get("pilot_ids_sha"),
         "pilot_verified": bool(pilot_info.get("verified")),
         "n_pilot_excluded": int(pilot_info.get("n_pilot", 0)),
         "outer_folds": int(p_cfg["outer_folds"]),
+        "split_seed": int(p_cfg["split_seed"]),
         "primary_seed": int(p_cfg["primary_seed"]),
+        "train_seeds": [int(s) for s in p_cfg["active_train_seeds"]],
         "tie_break_seed": int(p_cfg["tie_break_seed"]),
+        "bootstrap_seed": int(p_cfg["bootstrap_seed"]),
         "primary_fusion": str(p_cfg["primary_fusion"]),
         "defer_budget": float(p_cfg["defer_budget"]),
         "alpha_grid": [float(a) for a in p_cfg["alpha_grid"]],
@@ -571,6 +811,7 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
         "rare_exceptions_df": rare_df,
         "inventory_summary": inv_summary,
         "pilot_info": pilot_info,
+        "pilot_audit": pilot_audit,
         "manifest_sha": manifest_sha,
         "protocol_lock_sha": lock_sha,
     }
@@ -863,14 +1104,46 @@ def run_pilot_clean_replay(
     return status
 
 
+def _fold_dir(work_dir: Path, seed: int, fold_id: int) -> Path:
+    """Dedicated output directory per (train_seed, fold) so checkpoints/logits/preds never collide."""
+    return Path(work_dir) / "folds" / f"seed_{int(seed)}" / f"fold_{int(fold_id)}"
+
+
+def _resolve_external_seed_checkpoint(reuse_dir: Path | None, seed: int, fold_id: int) -> tuple[Path | None, str | None]:
+    """Locate an external checkpoint for (seed, fold) in either seed-nested or legacy flat layout."""
+    if reuse_dir is None:
+        return None, None
+    base = Path(reuse_dir)
+    candidates = [
+        base / "folds" / f"seed_{int(seed)}" / f"fold_{int(fold_id)}",
+        base / "folds" / f"fold_{int(fold_id)}",
+    ]
+    for fdir in candidates:
+        ckpt = fdir / "checkpoint.pt"
+        if ckpt.is_file():
+            expected_sha = None
+            done_p = fdir / "fold_done.json"
+            if done_p.is_file():
+                try:
+                    done = json.loads(done_p.read_text(encoding="utf-8"))
+                    if done.get("seed") is not None and int(done["seed"]) != int(seed):
+                        continue
+                    expected_sha = done.get("checkpoint_sha")
+                except Exception:
+                    expected_sha = None
+            return ckpt, expected_sha
+    return None, None
+
+
 def _fold_required_files(fold_dir: Path) -> list[Path]:
     return [
         fold_dir / "checkpoint.pt",
         fold_dir / "fold_routers.json",
         fold_dir / "fold_rules.json",
         fold_dir / "fold_alpha_selection.csv",
-        fold_dir / "oof_tracks.parquet",
+        fold_dir / "dev_fit_tracks.parquet",
         fold_dir / "cal_tracks.parquet",
+        fold_dir / "oof_tracks.parquet",
     ]
 
 
@@ -887,8 +1160,8 @@ def _is_fold_complete(fold_dir: Path, expected_lock_sha: str) -> bool:
     return all(p.is_file() for p in _fold_required_files(fold_dir))
 
 
-def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> dict:
-    """Train/resume one outer fold, cache logits, fit clean routers, and write OOF predictions."""
+def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu", seed: int | None = None) -> dict:
+    """Train/resume/reuse one (seed, fold), cache logits, fit clean routers, and write OOF predictions."""
     work_dir = Path(work_dir).resolve()
     cfg = json.loads((work_dir / "locked_config.json").read_text(encoding="utf-8"))
     prov = json.loads((work_dir / "provenance.json").read_text(encoding="utf-8"))
@@ -896,13 +1169,13 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     manifest_df = read_manifest_csv(work_dir / "manifest.csv")
 
     lock_sha = lock["protocol_lock_sha"]
-    fold_dir = work_dir / "folds" / f"fold_{int(fold_id)}"
+    p_cfg = cfg["proposal"]
+    seed_val = int(p_cfg["primary_seed"]) if seed is None else int(seed)
+    fold_dir = _fold_dir(work_dir, seed_val, int(fold_id))
     fold_dir.mkdir(parents=True, exist_ok=True)
     if _is_fold_complete(fold_dir, lock_sha):
         return json.loads((fold_dir / "fold_done.json").read_text(encoding="utf-8"))
 
-    p_cfg = cfg["proposal"]
-    seed = int(p_cfg["primary_seed"])
     role_col = f"fold_{int(fold_id)}_role"
     tr_fit = manifest_df[manifest_df[role_col] == "backbone_train"].reset_index(drop=True)
     tr_val = manifest_df[manifest_df[role_col] == "backbone_val"].reset_index(drop=True)
@@ -926,7 +1199,7 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     meta = fold_checkpoint_meta(
         cfg,
         fold_id=int(fold_id),
-        seed=seed,
+        seed=seed_val,
         train_ids=tr_fit["track_id"].tolist(),
         val_ids=tr_val["track_id"].tolist(),
         code_sha=prov["code_sha"],
@@ -934,12 +1207,20 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
         data_sha=prov["data_sha"],
     )
 
+    ext_ckpt_path, ext_expected_sha = (None, None)
+    if seed_val == int(p_cfg["primary_seed"]) and prov.get("reuse_seed17_dir"):
+        ext_ckpt_path, ext_expected_sha = _resolve_external_seed_checkpoint(
+            Path(prov["reuse_seed17_dir"]), seed_val, int(fold_id)
+        )
+
     def _progress(stage, eta):
         if stage is not None:
-            print(f"[fold {fold_id} @ {device}] {stage} (eta={eta:.1f}s)", flush=True)
+            print(f"[seed {seed_val} fold {fold_id} @ {device}] {stage} (eta={eta:.1f}s)", flush=True)
 
     model, ckpt_sha, ckpt_path, train_stats = prepare_fold_model(
-        data_root, tr_fit, tr_val, cfg, int(fold_id), seed, meta, device, fold_dir, _progress
+        data_root, tr_fit, tr_val, cfg, int(fold_id), seed_val, meta, device, fold_dir, _progress,
+        external_checkpoint_path=ext_ckpt_path,
+        external_expected_sha=ext_expected_sha,
     )
 
     eval_conds = dict(p_cfg["eval_conditions"])
@@ -947,11 +1228,12 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     all_conds = {**dev_conds, **eval_conds}
     req_pairs = _required_frame_mode_pairs(all_conds)
 
-    # Cache logits per (frame, mode) strictly for dev + test tracks (reused across conditions sharing F0/F15).
+    # Cache logits per (seed, fold, frame, mode) strictly for dev + test tracks.
     infer_mask = manifest_df[role_col].isin(["dev_fit", "dev_cal", "test"]).to_numpy()
     infer_tbl = manifest_df[infer_mask].reset_index(drop=True)
     cache_identity = {
         "protocol_lock_sha": lock_sha,
+        "seed": int(seed_val),
         "checkpoint_sha": ckpt_sha,
         "code_sha": prov["code_sha"],
         "config_sha": prov["config_sha"],
@@ -963,7 +1245,8 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     cache = {}
     for frame, mode in req_pairs:
         cache[(int(frame), str(mode))] = cached_fold_frames(
-            data_root, infer_tbl, model, device, cfg, cache_dir, cache_identity, int(fold_id), int(frame), str(mode), lambda: None, with_quality=False
+            data_root, infer_tbl, model, device, cfg, cache_dir, cache_identity,
+            int(fold_id), int(frame), str(mode), lambda: None, with_quality=False, seed=seed_val,
         )
 
     def _build_condition_frame(split_name: str, cond_name: str, m0: str, m15: str) -> pd.DataFrame:
@@ -978,18 +1261,24 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
         out = pd.concat([sub, feat_df, targ_df], axis=1)
         out["fold"] = int(fold_id)
         out["role"] = str(split_name)
-        out["seed"] = int(seed)
+        out["seed"] = int(seed_val)
         out["condition"] = str(cond_name)
-        out["roi_source"] = ROI_SOURCE_GT
+        if "roi_source" not in out.columns:
+            out["roi_source"] = ROI_SOURCE_GT
         return out
 
     dev_fit_clean = _build_condition_frame("dev_fit", "clean_clean", "clean", "clean")
     dev_cal_clean = _build_condition_frame("dev_cal", "clean_clean", "clean", "clean")
 
-    # Fit all 7 Ridge router variants on clean_clean dev_fit and select alpha on clean_clean dev_cal.
-    bundle, alpha_recs = fit_proposal_routers(dev_fit_clean, dev_cal_clean, cfg, fold=int(fold_id), seed=seed)
+    # Fit all Ridge router variants (protocol + exploratory interactions) on clean dev_fit, alpha on clean dev_cal.
+    bundle, alpha_recs = fit_proposal_routers(dev_fit_clean, dev_cal_clean, cfg, fold=int(fold_id), seed=seed_val)
     save_json(fold_dir / "fold_routers.json", _to_builtin(bundle.to_dict()))
     write_table(pd.DataFrame(alpha_recs), fold_dir / "fold_alpha_selection.csv")
+
+    fit_scores = bundle.score_frame0(dev_fit_clean)
+    for k_name, arr in fit_scores.items():
+        dev_fit_clean[f"score_{k_name}"] = arr
+    write_table(dev_fit_clean, fold_dir / "dev_fit_tracks.parquet")
 
     cal_scores = bundle.score_frame0(dev_cal_clean)
     for k_name, arr in cal_scores.items():
@@ -1020,15 +1309,16 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     # Verify all required files exist before writing completion marker.
     for req_p in _fold_required_files(fold_dir):
         if not req_p.is_file():
-            raise AssertionError(f"Fold {fold_id} missing expected output file {req_p}")
+            raise AssertionError(f"Seed {seed_val} fold {fold_id} missing expected output file {req_p}")
 
     done_payload = _to_builtin({
         "fold": int(fold_id),
-        "seed": int(seed),
+        "seed": int(seed_val),
         "device": str(device),
         "protocol_lock_sha": lock_sha,
         "checkpoint_sha": ckpt_sha,
         "checkpoint_path": str(ckpt_path),
+        "reused_checkpoint": bool(train_stats.get("reused_from_checkpoint", False)),
         "train_stats": train_stats,
         "selected_alphas": bundle.selected_alphas,
         "n_test_tracks": int(len(test_tbl)),
@@ -1038,54 +1328,99 @@ def run_fold_worker(work_dir: Path, fold_id: int, device_str: str = "cpu") -> di
     return done_payload
 
 
-def stage2_pilot_replay_and_train_folds(ctx: dict, s1: dict) -> dict:
-    """Stage 2: run optional pilot replay and train/recover all 3 outer folds (T4x2 parallel if available)."""
-    cfg = ctx["cfg"]
-    p_cfg = cfg["proposal"]
-    out_dir = Path(ctx["out_dir"])
-    data_root = Path(ctx["data_root"])
-    lock_sha = s1["protocol_lock_sha"]
+def verify_seed17_regression(out_dir: Path, primary_seed: int = 17, budget: float = 0.10, outer_folds: int = 3) -> dict:
+    """Verify seed-17 reference numbers before launching additional training seeds."""
+    out_dir = Path(out_dir)
+    oof_parts = []
+    for f_id in range(int(outer_folds)):
+        p = _fold_dir(out_dir, int(primary_seed), f_id) / "oof_tracks.parquet"
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing seed-{primary_seed} fold {f_id} OOF parquet at {p}")
+        oof_parts.append(pd.read_parquet(p))
+    oof_17 = pd.concat(oof_parts, ignore_index=True)
+    clean_17 = oof_17[oof_17["condition"] == "clean_clean"].copy()
 
-    pilot_res = run_pilot_clean_replay(
-        data_root=data_root,
-        cfg=cfg,
-        out_dir=out_dir,
-        old_results_dir=ctx.get("old_results_dir"),
-        pilot_manifest_path=ctx.get("pilot_manifest_path"),
-        device=ctx["device"],
-        pool_n=len(s1["manifest_df"]),
+    fixed_17 = evaluate_proposal_fixed_budget(
+        clean_17, budgets=(float(budget),), router_keys=PROPOSAL_ALL_ROUTERS, group_col="fold"
     )
+    fc_17 = build_rq1_fold_contrasts(fixed_17, budget=float(budget), condition="clean_clean", group_col="fold")
+    fc_folds = fc_17[fc_17["fold"] != "pooled"]
+    fc_pool = fc_17[fc_17["fold"] == "pooled"].iloc[0]
 
-    outer_folds = int(p_cfg["outer_folds"])
-    pending = [f for f in range(outer_folds) if not _is_fold_complete(out_dir / "folds" / f"fold_{f}", lock_sha)]
-    n_gpus = torch.cuda.device_count() if ctx["device"].type == "cuda" else 0
+    ov_pair = compare_router_pair_fixed_budget(
+        clean_17, "g1_roi", "confidence", budget=float(budget), condition="clean_clean", group_col="fold"
+    )
+    k_by_fold = [int(v) for v in fc_folds["k"].tolist()]
+    n_tracks = int(fc_pool["n_tracks"])
+    k_total = int(fc_pool["k"])
+    roi_minus_margin = int(round(float(fc_pool["roi_minus_margin_net_gain"])))
+    roi_minus_g0 = int(round(float(fc_pool["roi_minus_g0_net_gain"])))
+    both_sel = int(ov_pair["both_selected"])
+    only_sel = int(ov_pair["only_a_selected"])
 
+    matches_ref = bool(
+        n_tracks == 1046
+        and k_total == 105
+        and k_by_fold == [35, 35, 35]
+        and roi_minus_margin == -7
+        and roi_minus_g0 == 2
+        and both_sel == 83
+        and only_sel == 22
+    )
+    result = {
+        "primary_seed": int(primary_seed),
+        "n_tracks": n_tracks,
+        "k_total": k_total,
+        "k_by_fold": k_by_fold,
+        "roi_minus_margin_net_gain": roi_minus_margin,
+        "roi_minus_g0_net_gain": roi_minus_g0,
+        "roi_vs_confidence_both_selected": both_sel,
+        "roi_vs_confidence_only_one_side": only_sel,
+        "expected_reference": {
+            "n_tracks": 1046,
+            "k_total": 105,
+            "k_by_fold": [35, 35, 35],
+            "roi_minus_margin_net_gain": -7,
+            "roi_minus_g0_net_gain": 2,
+            "roi_vs_confidence_both_selected": 83,
+            "roi_vs_confidence_only_one_side": 22,
+        },
+        "matches_reference": matches_ref,
+    }
+    save_json(out_dir / "seed17_regression_check.json", _to_builtin(result))
+    return result
+
+
+def _run_seed_folds(out_dir: Path, seed_val: int, outer_folds: int, lock_sha: str, device: torch.device):
+    """Run/resume all pending folds for one seed (T4x2 parallel if available)."""
+    pending = [f for f in range(outer_folds) if not _is_fold_complete(_fold_dir(out_dir, seed_val, f), lock_sha)]
+    if not pending:
+        return
+    n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
     if n_gpus >= 2 and len(pending) >= 2:
-        # Spawn one worker process per T4 (2 concurrent workers), then assign 3rd fold to freed GPU.
         env = os.environ.copy()
         src_path = str(REPO / "src")
         env["PYTHONPATH"] = src_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         queue = list(pending)
         active: dict[int, tuple[int, subprocess.Popen]] = {}
-
         for gpu_idx in (0, 1):
             if queue:
                 f_id = queue.pop(0)
                 cmd = [
                     sys.executable, "-m", "voi.proposal_pipeline",
                     "--worker-fold", str(f_id),
+                    "--worker-seed", str(seed_val),
                     "--work-dir", str(out_dir),
                     "--device", f"cuda:{gpu_idx}",
                 ]
                 active[gpu_idx] = (f_id, subprocess.Popen(cmd, env=env))
-
         while active:
             finished_gpu = None
             for gpu_idx, (f_id, proc) in list(active.items()):
                 rc = proc.poll()
                 if rc is not None:
                     if rc != 0:
-                        raise RuntimeError(f"Fold worker {f_id} on cuda:{gpu_idx} exited with code {rc}")
+                        raise RuntimeError(f"Seed {seed_val} fold worker {f_id} on cuda:{gpu_idx} exited with code {rc}")
                     finished_gpu = gpu_idx
                     break
             if finished_gpu is not None:
@@ -1095,6 +1430,7 @@ def stage2_pilot_replay_and_train_folds(ctx: dict, s1: dict) -> dict:
                     cmd = [
                         sys.executable, "-m", "voi.proposal_pipeline",
                         "--worker-fold", str(next_f),
+                        "--worker-seed", str(seed_val),
                         "--work-dir", str(out_dir),
                         "--device", f"cuda:{finished_gpu}",
                     ]
@@ -1103,19 +1439,85 @@ def stage2_pilot_replay_and_train_folds(ctx: dict, s1: dict) -> dict:
                 time.sleep(1.0)
     else:
         for f_id in pending:
-            run_fold_worker(out_dir, f_id, str(ctx["device"]))
+            run_fold_worker(out_dir, f_id, str(device), seed=seed_val)
+
+
+def stage2_pilot_replay_and_train_folds(ctx: dict, s1: dict) -> dict:
+    """Stage 2: pilot replay, seed-17 regression gate, and multi-seed 3-fold training/reuse."""
+    cfg = ctx["cfg"]
+    p_cfg = cfg["proposal"]
+    out_dir = Path(ctx["out_dir"])
+    data_root = Path(ctx["data_root"])
+    lock_sha = s1["protocol_lock_sha"]
+
+    dataset = str(cfg.get("dataset", p_cfg.get("dataset", "gtsrb"))).lower()
+    if dataset == "gtsrb":
+        pilot_res = run_pilot_clean_replay(
+            data_root=data_root,
+            cfg=cfg,
+            out_dir=out_dir,
+            old_results_dir=ctx.get("old_results_dir"),
+            pilot_manifest_path=ctx.get("pilot_manifest_path"),
+            device=ctx["device"],
+            pool_n=len(s1["manifest_df"]),
+        )
+    else:
+        pilot_res = {"status": "not_applicable_non_gtsrb", "dataset": dataset}
+
+    outer_folds = int(p_cfg["outer_folds"])
+    primary_seed = int(p_cfg["primary_seed"])
+    active_seeds = [int(s) for s in p_cfg.get("active_train_seeds", [primary_seed])]
+
+    # 1) Run primary seed first and verify seed-17 regression (GTSRB only) before training additional seeds.
+    if primary_seed in active_seeds:
+        _run_seed_folds(out_dir, primary_seed, outer_folds, lock_sha, ctx["device"])
+        if dataset == "gtsrb":
+            reg_check = verify_seed17_regression(
+                out_dir, primary_seed=primary_seed, budget=float(p_cfg["defer_budget"]), outer_folds=outer_folds
+            )
+            if ctx.get("enforce_seed17_regression") and not reg_check["matches_reference"]:
+                raise RuntimeError(
+                    f"Seed-{primary_seed} regression check failed before launching additional seeds: {reg_check}"
+                )
+        else:
+            reg_check = {"applicable": False, "dataset": dataset, "matches_reference": True}
+    else:
+        reg_check = None
+
+    # 2) Run additional training seeds on the exact same locked manifest; benchmark 1st extra seed for 10h budget.
+    extra_seeds = [s for s in active_seeds if s != primary_seed]
+    extra_seed_durations: dict[int, float] = {}
+    first_extra_seed_seconds = None
+    projected_total_extra_hours = None
+    budget_hours = float(p_cfg.get("budget_hours", 10.0))
+
+    for idx_ex, s_val in enumerate(extra_seeds):
+        t_s = time.monotonic()
+        _run_seed_folds(out_dir, s_val, outer_folds, lock_sha, ctx["device"])
+        dur_s = float(time.monotonic() - t_s)
+        extra_seed_durations[s_val] = dur_s
+        if idx_ex == 0:
+            first_extra_seed_seconds = dur_s
+            projected_total_extra_hours = float(dur_s * len(extra_seeds) / 3600.0)
+            print(
+                f"First extra seed ({s_val}) finished in {dur_s/60.0:.2f} min; "
+                f"projected {len(extra_seeds)} extra seeds = {projected_total_extra_hours:.2f} h (budget={budget_hours:.1f} h)."
+            )
 
     fold_records = {}
     train_stats_rows = []
-    for f_id in range(outer_folds):
-        f_dir = out_dir / "folds" / f"fold_{f_id}"
-        if _is_fold_complete(f_dir, lock_sha):
-            done = json.loads((f_dir / "fold_done.json").read_text(encoding="utf-8"))
-            fold_records[f_id] = done
-            ts = dict(done.get("train_stats", {}))
-            ts["fold"] = int(f_id)
-            ts["device"] = done.get("device")
-            train_stats_rows.append(ts)
+    for s_val in active_seeds:
+        for f_id in range(outer_folds):
+            f_dir = _fold_dir(out_dir, s_val, f_id)
+            if _is_fold_complete(f_dir, lock_sha):
+                done = json.loads((f_dir / "fold_done.json").read_text(encoding="utf-8"))
+                fold_records[(s_val, f_id)] = done
+                ts = dict(done.get("train_stats", {}))
+                ts["seed"] = int(s_val)
+                ts["fold"] = int(f_id)
+                ts["device"] = done.get("device")
+                ts["reused_checkpoint"] = bool(done.get("reused_checkpoint", False))
+                train_stats_rows.append(ts)
 
     train_stats_df = pd.DataFrame(train_stats_rows)
     if not train_stats_df.empty:
@@ -1129,18 +1531,24 @@ def stage2_pilot_replay_and_train_folds(ctx: dict, s1: dict) -> dict:
     eta_info = {
         "run_mode": cfg["run_mode"],
         "n_pool": int(n_pool),
+        "active_train_seeds": active_seeds,
         "elapsed_stage2_s": elapsed_s,
         "observed_fold_train_s_sum": total_train_s,
+        "first_extra_seed_seconds": first_extra_seed_seconds,
+        "extra_seed_durations_s": {str(k): v for k, v in extra_seed_durations.items()},
+        "projected_extra_seeds_hours": projected_total_extra_hours,
+        "within_10h_budget": (None if projected_total_extra_hours is None else bool(projected_total_extra_hours < budget_hours)),
         "observed_mean_seconds_per_epoch": float(train_stats_df["seconds_per_epoch"].mean()) if ("seconds_per_epoch" in train_stats_df.columns and not train_stats_df.empty) else 0.0,
         "peak_vram_mb_max": float(train_stats_df["peak_vram_mb"].max()) if ("peak_vram_mb" in train_stats_df.columns and not train_stats_df.empty) else 0.0,
         "full_online_replay_cells": int(n_pool * len(p_cfg["eval_conditions"]) * n_rq3_policies),
         "full_eval_conditions_count": int(n_eval_conds),
-        "budget_hours": float(p_cfg.get("budget_hours", 10.0)),
+        "budget_hours": budget_hours,
     }
     save_json(out_dir / "eta_estimate.json", _to_builtin(eta_info))
 
     return {
         "pilot_status": pilot_res,
+        "seed17_regression": reg_check,
         "fold_records": fold_records,
         "train_stats_df": train_stats_df,
         "eta_info": eta_info,
@@ -1148,33 +1556,52 @@ def stage2_pilot_replay_and_train_folds(ctx: dict, s1: dict) -> dict:
 
 
 def stage3_fit_routers_and_rq1(ctx: dict, s1: dict, s2: dict) -> dict:
-    """Stage 3: pool OOF per-track logs and compute RQ1 fixed-budget tables, ablations, and shift checks."""
+    """Stage 3: pool OOF logs across seeds, verify invariants, run RQ1 + ROI stratification + interactions."""
     del s1, s2
     cfg = ctx["cfg"]
     p_cfg = cfg["proposal"]
     out_dir = Path(ctx["out_dir"])
     lock_sha = json.loads((out_dir / "protocol_lock.json").read_text(encoding="utf-8"))["protocol_lock_sha"]
     outer_folds = int(p_cfg["outer_folds"])
+    primary_seed = int(p_cfg["primary_seed"])
+    active_seeds = [int(s) for s in p_cfg.get("active_train_seeds", [primary_seed])]
 
-    oof_parts, cal_parts, alpha_parts = [], [], []
-    completed_folds = []
-    for f_id in range(outer_folds):
-        f_dir = out_dir / "folds" / f"fold_{f_id}"
-        if not _is_fold_complete(f_dir, lock_sha):
-            continue
-        completed_folds.append(f_id)
-        oof_parts.append(pd.read_parquet(f_dir / "oof_tracks.parquet"))
-        cal_parts.append(pd.read_parquet(f_dir / "cal_tracks.parquet"))
-        alpha_parts.append(pd.read_csv(f_dir / "fold_alpha_selection.csv"))
+    oof_parts, cal_parts, fit_parts, alpha_parts = [], [], [], []
+    completed_seed_folds = []
+    completed_folds_primary = []
+
+    for s_val in active_seeds:
+        for f_id in range(outer_folds):
+            f_dir = _fold_dir(out_dir, s_val, f_id)
+            if not _is_fold_complete(f_dir, lock_sha):
+                continue
+            completed_seed_folds.append((s_val, f_id))
+            if s_val == primary_seed:
+                completed_folds_primary.append(f_id)
+            oof_parts.append(pd.read_parquet(f_dir / "oof_tracks.parquet"))
+            cal_parts.append(pd.read_parquet(f_dir / "cal_tracks.parquet"))
+            fit_parts.append(pd.read_parquet(f_dir / "dev_fit_tracks.parquet"))
+            alpha_parts.append(pd.read_csv(f_dir / "fold_alpha_selection.csv"))
 
     if not oof_parts:
-        raise RuntimeError("No completed folds found to aggregate in Stage 3")
+        raise RuntimeError("No completed (seed, fold) outputs found to aggregate in Stage 3")
 
-    oof_df = pd.concat(oof_parts, ignore_index=True)
-    cal_df = pd.concat(cal_parts, ignore_index=True)
-    alpha_df = pd.concat(alpha_parts, ignore_index=True)
+    oof_all_df = pd.concat(oof_parts, ignore_index=True)
+    cal_all_df = pd.concat(cal_parts, ignore_index=True)
+    dev_fit_all_df = pd.concat(fit_parts, ignore_index=True)
+    alpha_all_df = pd.concat(alpha_parts, ignore_index=True)
 
-    # Save per-track logs BEFORE computing any summary tables.
+    # Save multi-seed per-track logs BEFORE computing any summary tables.
+    write_table(oof_all_df, out_dir / "oof_tracks_all_seeds.parquet")
+    write_table(cal_all_df, out_dir / "cal_tracks_all_seeds.parquet")
+    write_table(dev_fit_all_df, out_dir / "dev_fit_tracks_all_seeds.parquet")
+    write_table(alpha_all_df, out_dir / "alpha_selection_all_seeds.csv")
+
+    # Backward-compatible primary-seed slices.
+    oof_df = oof_all_df[oof_all_df["seed"] == primary_seed].copy() if (oof_all_df["seed"] == primary_seed).any() else oof_all_df.copy()
+    cal_df = cal_all_df[cal_all_df["seed"] == primary_seed].copy() if (cal_all_df["seed"] == primary_seed).any() else cal_all_df.copy()
+    alpha_df = alpha_all_df[alpha_all_df["seed"] == primary_seed].copy() if (alpha_all_df["seed"] == primary_seed).any() else alpha_all_df.copy()
+
     write_table(oof_df, out_dir / "oof_tracks.parquet")
     write_table(cal_df, out_dir / "cal_tracks.parquet")
     write_table(alpha_df, out_dir / "alpha_selection.csv")
@@ -1229,6 +1656,9 @@ def stage3_fit_routers_and_rq1(ctx: dict, s1: dict, s2: dict) -> dict:
     roi_vs_conf_overlap_df = build_router_pair_overlap_table(roi_vs_conf_pair, group_col="fold")
     write_table(roi_vs_conf_overlap_df, out_dir / "rq1_roi_vs_confidence_overlap.csv")
 
+    table5_display_df = format_table5_overlap_display(roi_vs_conf_overlap_df, group_col="fold")
+    write_table(table5_display_df, out_dir / "rq1_table5_overlap_display.csv")
+
     budget_sens_contrasts_df = build_budget_sensitivity_contrasts(
         clean_sens_df,
         budgets=tuple(float(b) for b in p_cfg["clean_sensitivity_budgets"]),
@@ -1238,18 +1668,131 @@ def stage3_fit_routers_and_rq1(ctx: dict, s1: dict, s2: dict) -> dict:
     )
     write_table(budget_sens_contrasts_df, out_dir / "rq1_budget_sensitivity_contrasts.csv")
 
-    inv_res = verify_proposal_invariants(
-        oof_df,
+    # Multi-seed fixed-budget evaluation + contrasts + exploratory ROI stratification & interactions.
+    multiseed_fixed_df = evaluate_multiseed_fixed_budget(
+        oof_all_df[oof_all_df["condition"] == "clean_clean"],
+        budgets=(float(p_cfg["defer_budget"]),),
         router_keys=PROPOSAL_ALL_ROUTERS,
-        budget=float(p_cfg["defer_budget"]),
-        condition_pairs=[tuple(p) for p in p_cfg["rq2_pairs"]],
         group_col="fold",
-        rng_seed=int(p_cfg["primary_seed"]),
     )
+    multiseed_by_seed_df, multiseed_contrasts_df = build_multiseed_contrasts(
+        multiseed_fixed_df,
+        budget=float(p_cfg["defer_budget"]),
+        condition="clean_clean",
+        group_col="fold",
+    )
+    write_table(multiseed_by_seed_df, out_dir / "rq1_multiseed_by_seed_fold.csv")
+    write_table(multiseed_contrasts_df, out_dir / "rq1_multiseed_contrasts.csv")
+
+    # Per-router cross-seed clean accuracy summary.
+    ms_acc_rows = []
+    for r_key, r_grp in multiseed_fixed_df.groupby("router", sort=False):
+        per_seed = []
+        for s_val, s_grp in r_grp.groupby("seed", sort=True):
+            n_tot = int(s_grp["n_tracks"].sum())
+            acc_s = 100.0 * float((s_grp["accuracy"] * s_grp["n_tracks"]).sum()) / float(n_tot)
+            net_s = float(s_grp["net_correct_gain"].sum())
+            per_seed.append((int(s_val), acc_s, net_s))
+        accs = [p[1] for p in per_seed]
+        nets = [p[2] for p in per_seed]
+        ms_acc_rows.append({
+            "router": str(r_key),
+            "label": str(r_grp["label"].iloc[0]),
+            "n_tracks_per_seed": int(r_grp[r_grp["seed"] == per_seed[0][0]]["n_tracks"].sum()),
+            "n_seeds": int(len(per_seed)),
+            "mean_acc_pct": float(np.mean(accs)),
+            "sd_acc_pct": float(np.std(accs, ddof=1)) if len(accs) > 1 else 0.0,
+            "min_acc_pct": float(np.min(accs)),
+            "max_acc_pct": float(np.max(accs)),
+            "mean_net_gain": float(np.mean(nets)),
+            "sd_net_gain": float(np.std(nets, ddof=1)) if len(nets) > 1 else 0.0,
+        })
+    multiseed_acc_df = pd.DataFrame(ms_acc_rows)
+    write_table(multiseed_acc_df, out_dir / "rq1_multiseed_clean_accuracy.csv")
+
+    interaction_df = multiseed_contrasts_df[
+        multiseed_contrasts_df["comparison"].isin([
+            "g1_roi_vs_g0",
+            "ridge_crop_vs_g0",
+            "g1_roi_interact_vs_g0",
+            "g1_roi_interact_vs_g1_roi",
+            "ridge_crop_interact_vs_g0",
+            "ridge_crop_interact_vs_ridge_crop",
+        ])
+    ].reset_index(drop=True)
+    write_table(interaction_df, out_dir / "rq1_roi_interaction_contrasts.csv")
+
+    roi_strat_by_seed_df, roi_strat_summary_df, roi_thresh_df = evaluate_roi_size_stratification(
+        dev_fit_all_df,
+        oof_all_df,
+        budget=float(p_cfg["defer_budget"]),
+        condition="clean_clean",
+        routers=("g0", "g1_roi", "margin", "confidence", "ridge_crop", "g1_roi_interact", "ridge_crop_interact"),
+        size_col="log_roi_area",
+        group_col="fold",
+    )
+    write_table(roi_strat_by_seed_df, out_dir / "rq1_roi_size_stratification_by_seed.csv")
+    write_table(roi_strat_summary_df, out_dir / "rq1_roi_size_stratification_summary.csv")
+    write_table(roi_thresh_df, out_dir / "roi_size_tertile_thresholds.csv")
+
+    crop_strat_by_seed_df, crop_strat_summary_df, _ = evaluate_roi_size_stratification(
+        dev_fit_all_df,
+        oof_all_df,
+        budget=float(p_cfg["defer_budget"]),
+        condition="clean_clean",
+        routers=("g0", "g1_roi", "ridge_crop", "g1_roi_interact", "ridge_crop_interact"),
+        size_col="log_crop_area",
+        group_col="fold",
+    )
+    del crop_strat_by_seed_df
+    write_table(crop_strat_summary_df, out_dir / "rq1_crop_size_stratification_summary.csv")
+
+    has_lighting = "lighting_condition" in oof_all_df.columns and oof_all_df["lighting_condition"].nunique() >= 2
+    if has_lighting:
+        lighting_by_seed_df, lighting_summary_df = evaluate_lighting_subgroups(
+            oof_all_df,
+            budget=float(p_cfg["defer_budget"]),
+            condition="clean_clean",
+            group_col="fold",
+        )
+        day_to_night_df = evaluate_day_to_night_transfer(
+            dev_fit_all_df,
+            cal_all_df,
+            oof_all_df,
+            cfg,
+            budget=float(p_cfg["defer_budget"]),
+            condition="clean_clean",
+            group_col="fold",
+        )
+        write_table(lighting_by_seed_df, out_dir / "rq1_lighting_subgroup_by_seed.csv")
+        write_table(lighting_summary_df, out_dir / "rq1_lighting_subgroup_summary.csv")
+        write_table(day_to_night_df, out_dir / "rq1_day_to_night_shift.csv")
+    else:
+        lighting_by_seed_df = pd.DataFrame()
+        lighting_summary_df = pd.DataFrame()
+        day_to_night_df = pd.DataFrame()
+
+    inv_res = None
+    for s_val in sorted(int(s) for s in oof_all_df["seed"].unique()):
+        inv_s = verify_proposal_invariants(
+            oof_all_df[oof_all_df["seed"] == s_val],
+            router_keys=PROPOSAL_ALL_ROUTERS,
+            budget=float(p_cfg["defer_budget"]),
+            condition_pairs=[tuple(p) for p in p_cfg["rq2_pairs"]],
+            group_col="fold",
+            rng_seed=int(p_cfg["primary_seed"]),
+        )
+        if s_val == primary_seed or inv_res is None:
+            inv_res = inv_s
 
     return {
-        "completed_folds": completed_folds,
+        "completed_folds": completed_folds_primary,
+        "completed_seed_folds": completed_seed_folds,
         "oof_df": oof_df,
+        "oof_all_df": oof_all_df,
+        "cal_df": cal_df,
+        "cal_all_df": cal_all_df,
+        "dev_fit_all_df": dev_fit_all_df,
         "clean_oof": clean_oof,
         "fixed_clean_10": fixed_clean_10,
         "clean_sens_df": clean_sens_df,
@@ -1258,21 +1801,37 @@ def stage3_fit_routers_and_rq1(ctx: dict, s1: dict, s2: dict) -> dict:
         "pair_breakdowns": pair_breakdowns,
         "fold_contrasts_df": fold_contrasts_df,
         "roi_vs_conf_overlap_df": roi_vs_conf_overlap_df,
+        "table5_display_df": table5_display_df,
         "budget_sens_contrasts_df": budget_sens_contrasts_df,
+        "multiseed_by_seed_df": multiseed_by_seed_df,
+        "multiseed_contrasts_df": multiseed_contrasts_df,
+        "multiseed_acc_df": multiseed_acc_df,
+        "interaction_df": interaction_df,
+        "roi_strat_by_seed_df": roi_strat_by_seed_df,
+        "roi_strat_summary_df": roi_strat_summary_df,
+        "roi_thresh_df": roi_thresh_df,
+        "crop_strat_summary_df": crop_strat_summary_df,
+        "lighting_by_seed_df": lighting_by_seed_df,
+        "lighting_summary_df": lighting_summary_df,
+        "day_to_night_df": day_to_night_df,
         "invariants": inv_res,
     }
 
 
 def stage4_rq2_bootstrap_and_rq3_online(ctx: dict, s1: dict, s2: dict, s3: dict) -> dict:
-    """Stage 4: RQ2 Dual-Oracle, stratified-by-fold paired bootstrap, and RQ3 single-GPU online replay."""
+    """Stage 4: RQ2 Dual-Oracle, shared-track multi-seed bootstrap, power, and RQ3 online replay."""
     del s1, s2
     cfg = ctx["cfg"]
     p_cfg = cfg["proposal"]
     out_dir = Path(ctx["out_dir"])
     oof_df = s3["oof_df"]
+    oof_all_df = s3.get("oof_all_df", oof_df)
+    cal_all_df = s3.get("cal_all_df", s3.get("cal_df", pd.DataFrame()))
     present_conds = set(oof_df["condition"].astype(str))
+    bootstrap_seed = int(p_cfg.get("bootstrap_seed", p_cfg["primary_seed"]))
+    primary_seed = int(p_cfg["primary_seed"])
 
-    # 1. RQ2 Dual-Oracle + bootstrap (on available F0-matched condition pairs).
+    # 1. RQ2 Dual-Oracle + bootstrap (on primary seed F0-matched condition pairs).
     valid_pairs = [tuple(p) for p in p_cfg["rq2_pairs"] if p[0] in present_conds and p[1] in present_conds]
     rq2_routers = tuple(p_cfg.get("rq1_shift_routers", ["confidence", "margin", "g0", "g1_roi"]))
     if valid_pairs:
@@ -1289,7 +1848,7 @@ def stage4_rq2_bootstrap_and_rq3_online(ctx: dict, s1: dict, s2: dict, s3: dict)
             routers=rq2_routers,
             budget=float(p_cfg["defer_budget"]),
             n_bootstrap=int(p_cfg["bootstrap_samples"]),
-            bootstrap_seed=int(p_cfg["primary_seed"]),
+            bootstrap_seed=bootstrap_seed,
             group_col="fold",
         )
     else:
@@ -1300,7 +1859,7 @@ def stage4_rq2_bootstrap_and_rq3_online(ctx: dict, s1: dict, s2: dict, s3: dict)
     write_table(rq2_by_fold_df, out_dir / "rq2_dual_oracle_by_fold.csv")
     write_table(rq2_boot_df, out_dir / "rq2_dual_oracle_bootstrap.csv")
 
-    # 2. Paired OOF bootstrap on clean_clean@10% (primary H1 + Holm-adjusted secondary family).
+    # 2. Paired OOF bootstrap on clean_clean@10% (primary H1 + secondary + separate exploratory_interaction family).
     contrasts = [
         ("g1_roi", "margin", "Ridge + ROI − Margin (Chính H1)", "primary"),
         ("g1_roi", "g0", "Ridge + ROI − Ridge xác suất (Giá trị ROI)", "secondary_clean"),
@@ -1312,6 +1871,10 @@ def stage4_rq2_bootstrap_and_rq3_online(ctx: dict, s1: dict, s2: dict, s3: dict)
         ("g0", "ridge_no_p", "Ridge xác suất − Bỏ P", "secondary_ablation"),
         ("g0", "ridge_no_m", "Ridge xác suất − Bỏ M", "secondary_ablation"),
         ("g0", "ridge_no_h", "Ridge xác suất − Bỏ H", "secondary_ablation"),
+        ("g1_roi_interact", "g0", "Ridge + ROI + ROI×Margin − g0 (Thăm dò)", "exploratory_interaction"),
+        ("g1_roi_interact", "g1_roi", "Ridge + ROI + ROI×Margin − g1_roi (Thăm dò)", "exploratory_interaction"),
+        ("ridge_crop_interact", "g0", "Ridge + crop + crop×Margin − g0 (Thăm dò)", "exploratory_interaction"),
+        ("ridge_crop_interact", "ridge_crop", "Ridge + crop + crop×Margin − Ridge + crop (Thăm dò)", "exploratory_interaction"),
     ]
     boot_df = paired_oof_bootstrap(
         oof_df,
@@ -1319,48 +1882,93 @@ def stage4_rq2_bootstrap_and_rq3_online(ctx: dict, s1: dict, s2: dict, s3: dict)
         condition="clean_clean",
         budget=float(p_cfg["defer_budget"]),
         n_bootstrap=int(p_cfg["bootstrap_samples"]),
-        bootstrap_seed=int(p_cfg["primary_seed"]),
+        bootstrap_seed=bootstrap_seed,
         group_col="fold",
         practical_margin_pp=float(p_cfg.get("practical_margin_pp", 1.0)),
     )
     write_table(boot_df, out_dir / "oof_bootstrap_contrasts.csv")
 
-    # 3. RQ3 online replay on a single idle device (never reusing pilot latency).
+    # 3. Multi-seed shared-track bootstrap (evaluating exact same N tracks across all seeds).
+    multiseed_boot_df = paired_multiseed_oof_bootstrap(
+        oof_all_df,
+        contrasts=[
+            ("g1_roi", "margin", "Ridge + ROI (g1_roi) − Margin (Chính H1)", "primary"),
+            ("g1_roi", "g0", "Ridge + ROI (g1_roi) − Ridge xác suất (g0) (Giá trị ROI)", "secondary_clean"),
+            ("ridge_crop", "margin", "Ridge + crop − Margin", "secondary_clean"),
+            ("ridge_crop", "g0", "Ridge + crop − Ridge xác suất (g0)", "secondary_clean"),
+            ("g0", "margin", "Ridge xác suất (g0) − Margin", "secondary_clean"),
+            ("g1_roi_interact", "g0", "Ridge + ROI + ROI×Margin − g0 (Thăm dò)", "exploratory_interaction"),
+            ("g1_roi_interact", "g1_roi", "Ridge + ROI + ROI×Margin − g1_roi (Thăm dò)", "exploratory_interaction"),
+            ("ridge_crop_interact", "g0", "Ridge + crop + crop×Margin − g0 (Thăm dò)", "exploratory_interaction"),
+            ("ridge_crop_interact", "ridge_crop", "Ridge + crop + crop×Margin − Ridge + crop (Thăm dò)", "exploratory_interaction"),
+        ],
+        condition="clean_clean",
+        budget=float(p_cfg["defer_budget"]),
+        n_bootstrap=int(p_cfg["bootstrap_samples"]),
+        bootstrap_seed=bootstrap_seed,
+        group_col="fold",
+        practical_margin_pp=float(p_cfg.get("practical_margin_pp", 1.0)),
+    )
+    write_table(multiseed_boot_df, out_dir / "rq1_multiseed_bootstrap_contrasts.csv")
+
+    # 4. Paired correctness-disagreement power & sample-size simulation.
+    power_df = compute_paired_disagreement_power(
+        oof_all_df,
+        contrasts=[
+            ("g1_roi", "margin", "Ridge + ROI − Margin (Chính H1)", "primary"),
+            ("g1_roi", "g0", "Ridge + ROI − Ridge xác suất (Giá trị ROI)", "secondary_clean"),
+        ],
+        condition="clean_clean",
+        budget=float(p_cfg["defer_budget"]),
+        target_pp=float(p_cfg.get("power_target_pp", 1.0)),
+        n_sim=int(p_cfg.get("power_sim_draws", 400)),
+        sim_seed=bootstrap_seed,
+        group_col="fold",
+    )
+    write_table(power_df, out_dir / "rq1_paired_disagreement_power.csv")
+
+    # 5. RQ3 online replay on a single idle device (scoped by default to seed 17, processing time only).
     data_root = Path(ctx["data_root"])
     online_device = torch.device("cuda:0" if ctx["device"].type == "cuda" else "cpu")
     eval_conds = dict(p_cfg["eval_conditions"])
+    rq3_seeds = [int(s) for s in p_cfg.get("rq3_online_seeds", [primary_seed])]
+    available_seeds = set(int(s) for s in oof_all_df["seed"].unique())
+    rq3_seeds = [s for s in rq3_seeds if s in available_seeds] or [primary_seed]
     online_logs = []
-    for f_id in s3["completed_folds"]:
-        f_dir = out_dir / "folds" / f"fold_{f_id}"
-        part_path = f_dir / "online_tracks.parquet"
-        if part_path.is_file():
-            online_logs.append(pd.read_parquet(part_path))
-            continue
+    for s_val in rq3_seeds:
+        s_oof = oof_all_df[oof_all_df["seed"] == s_val]
+        for f_id in sorted(int(f) for f in s_oof["fold"].unique()):
+            f_dir = _fold_dir(out_dir, s_val, f_id)
+            part_path = f_dir / "online_tracks.parquet"
+            if part_path.is_file():
+                online_logs.append(pd.read_parquet(part_path))
+                continue
 
-        bundle = ProposalRouterBundle.from_dict(json.loads((f_dir / "fold_routers.json").read_text(encoding="utf-8")))
-        rules_raw = json.loads((f_dir / "fold_rules.json").read_text(encoding="utf-8"))
-        rules = [Rule(**r) for r in rules_raw]
-        state = torch.load(f_dir / "checkpoint.pt", weights_only=True, map_location="cpu")
-        model = make_model(cfg, False)
-        model.load_state_dict(state["state_dict"], strict=True)
-        model = model.to(online_device).eval()
-        online = Online(data_root, model, online_device, cfg)
+            bundle = ProposalRouterBundle.from_dict(json.loads((f_dir / "fold_routers.json").read_text(encoding="utf-8")))
+            rules_raw = json.loads((f_dir / "fold_rules.json").read_text(encoding="utf-8"))
+            rules = [Rule(**r) for r in rules_raw]
+            state = torch.load(f_dir / "checkpoint.pt", weights_only=True, map_location="cpu")
+            model = make_model(cfg, False)
+            model.load_state_dict(state["state_dict"], strict=True)
+            model = model.to(online_device).eval()
+            online = Online(data_root, model, online_device, cfg)
 
-        fold_oof = oof_df[oof_df["fold"] == f_id].reset_index(drop=True)
-        fold_part = evaluate(
-            online,
-            fold_oof,
-            eval_conds,
-            rules,
-            bundle,
-            cfg,
-            seed=int(p_cfg["primary_seed"]) + int(f_id),
-            check_time=lambda: None,
-        )
-        fold_part["fold"] = int(f_id)
-        fold_part["latency_source"] = f"measured_online_{online_device}"
-        write_table(fold_part, part_path)
-        online_logs.append(fold_part)
+            fold_oof = s_oof[s_oof["fold"] == f_id].reset_index(drop=True)
+            fold_part = evaluate(
+                online,
+                fold_oof,
+                eval_conds,
+                rules,
+                bundle,
+                cfg,
+                seed=int(s_val) + int(f_id),
+                check_time=lambda: None,
+            )
+            fold_part["fold"] = int(f_id)
+            fold_part["seed"] = int(s_val)
+            fold_part["latency_source"] = f"measured_online_{online_device}_seed_{s_val}"
+            write_table(fold_part, part_path)
+            online_logs.append(fold_part)
 
     online_df = pd.concat(online_logs, ignore_index=True) if online_logs else pd.DataFrame()
     write_table(online_df, out_dir / "online_tracks.parquet")
@@ -1368,42 +1976,114 @@ def stage4_rq2_bootstrap_and_rq3_online(ctx: dict, s1: dict, s2: dict, s3: dict)
     write_table(rq3_summary_df, out_dir / "appendix_rq3_online_cost.csv")
     write_table(rq3_by_fold_df, out_dir / "rq3_online_by_fold.csv")
 
+    online_scope = f"seeds={rq3_seeds}_processing_only_excl_interframe_wait"
+    horizon_df = build_rq3_horizon_tradeoff_table(rq3_summary_df, condition="clean_clean", online_timing_scope=online_scope)
+    write_table(horizon_df, out_dir / "table_rq3_f0_f15_tradeoff.csv")
+
+    early_curve_df = build_early_exit_tradeoff_curve(
+        cal_all_df, oof_all_df, cfg, condition="clean_clean", group_col="fold"
+    )
+    write_table(early_curve_df, out_dir / "rq3_early_exit_tradeoff_curve.csv")
+
+    has_lighting = "lighting_condition" in oof_all_df.columns and oof_all_df["lighting_condition"].nunique() >= 2
+    if has_lighting:
+        lighting_boot_df = paired_lighting_bootstrap(
+            oof_all_df,
+            contrasts=[
+                ("g1_roi", "margin", "Ridge + ROI (g1_roi) − Margin (Chính H1)", "primary"),
+                ("g1_roi", "g0", "Ridge + ROI (g1_roi) − Ridge xác suất (g0) (Giá trị ROI)", "secondary_clean"),
+                ("g0", "margin", "Ridge xác suất (g0) − Margin", "secondary_clean"),
+            ],
+            condition="clean_clean",
+            budget=float(p_cfg["defer_budget"]),
+            n_bootstrap=int(p_cfg["bootstrap_samples"]),
+            bootstrap_seed=bootstrap_seed,
+            group_col="fold",
+            practical_margin_pp=float(p_cfg.get("practical_margin_pp", 1.0)),
+        )
+        rq2_lighting_df, rq2_lighting_comp_df = evaluate_rq2_by_lighting(
+            oof_df,
+            condition_pairs=valid_pairs or [("clean_clean", "clean_blur")],
+            router_keys=rq2_routers,
+            budget=float(p_cfg["defer_budget"]),
+            group_col="fold",
+        )
+        rq3_lighting_df, rq3_lighting_horizon_df = summarize_rq3_by_lighting(
+            online_df, condition="clean_clean", group_col="fold"
+        )
+        write_table(lighting_boot_df, out_dir / "rq1_lighting_bootstrap_contrasts.csv")
+        write_table(rq2_lighting_df, out_dir / "rq2_dual_oracle_by_lighting.csv")
+        write_table(rq2_lighting_comp_df, out_dir / "rq2_lighting_oracle_comparison.csv")
+        write_table(rq3_lighting_df, out_dir / "rq3_lighting_online_summary.csv")
+        write_table(rq3_lighting_horizon_df, out_dir / "table_rq3_lighting_tradeoff.csv")
+    else:
+        lighting_boot_df = pd.DataFrame()
+        rq2_lighting_df = pd.DataFrame()
+        rq2_lighting_comp_df = pd.DataFrame()
+        rq3_lighting_df = pd.DataFrame()
+        rq3_lighting_horizon_df = pd.DataFrame()
+
     return {
         "rq2_df": rq2_df,
         "rq2_by_fold_df": rq2_by_fold_df,
         "rq2_boot_df": rq2_boot_df,
         "boot_df": boot_df,
+        "multiseed_boot_df": multiseed_boot_df,
+        "power_df": power_df,
         "online_df": online_df,
         "rq3_summary_df": rq3_summary_df,
         "rq3_by_fold_df": rq3_by_fold_df,
+        "horizon_df": horizon_df,
+        "early_curve_df": early_curve_df,
+        "lighting_boot_df": lighting_boot_df,
+        "rq2_lighting_df": rq2_lighting_df,
+        "rq2_lighting_comp_df": rq2_lighting_comp_df,
+        "rq3_lighting_df": rq3_lighting_df,
+        "rq3_lighting_horizon_df": rq3_lighting_horizon_df,
     }
 
 
 def stage5_verify_and_export(ctx: dict, s1: dict, s2: dict, s3: dict, s4: dict) -> dict:
-    """Stage 5: verify all 3 folds complete, export Tables 1-2, Figures 1-2, and audit sum(g)."""
+    """Stage 5: verify all (seed, fold) pairs complete, export tables, figures, and summary."""
     del s2
     cfg = ctx["cfg"]
     p_cfg = cfg["proposal"]
     out_dir = Path(ctx["out_dir"])
     outer_folds = int(p_cfg["outer_folds"])
+    primary_seed = int(p_cfg["primary_seed"])
+    active_seeds = [int(s) for s in p_cfg.get("active_train_seeds", [primary_seed])]
     lock_sha = s1["protocol_lock_sha"]
 
-    missing_folds = [f for f in range(outer_folds) if not _is_fold_complete(out_dir / "folds" / f"fold_{f}", lock_sha)]
-    if missing_folds:
+    missing_seed_folds = [
+        {"seed": int(s_val), "fold": int(f_id)}
+        for s_val in active_seeds
+        for f_id in range(outer_folds)
+        if not _is_fold_complete(_fold_dir(out_dir, s_val, f_id), lock_sha)
+    ]
+    missing_folds_primary = [
+        f_id for f_id in range(outer_folds)
+        if not _is_fold_complete(_fold_dir(out_dir, primary_seed, f_id), lock_sha)
+    ]
+    if missing_seed_folds:
         status = {
             "complete": False,
-            "missing_folds": missing_folds,
-            "completed_folds": [f for f in range(outer_folds) if f not in missing_folds],
-            "message": f"Chưa hoàn tất đủ {outer_folds} fold (thiếu {missing_folds}). Chạy lại để resume.",
+            "missing_folds": missing_folds_primary,
+            "missing_seed_folds": missing_seed_folds,
+            "completed_folds": [f for f in range(outer_folds) if f not in missing_folds_primary],
+            "message": f"Chưa hoàn tất đủ {len(active_seeds)}×{outer_folds} (seed, fold) (thiếu {missing_seed_folds}). Chạy lại để resume.",
         }
         save_json(out_dir / "status.json", status)
         return status
+
+    dataset = str(cfg.get("dataset", p_cfg.get("dataset", "gtsrb"))).lower()
+    dataset_label = str(p_cfg.get("dataset_display_name", "GTSRB"))
 
     table1_df = build_proposal_table1_data_split(
         s1["inventory_summary"],
         s1["manifest_df"],
         s1["rare_exceptions_df"],
         s1["pilot_info"],
+        dataset_display_name=dataset_label,
     )
     table2_df = build_proposal_table2_clean_accuracy(
         s3["fixed_clean_10"],
@@ -1424,6 +2104,26 @@ def stage5_verify_and_export(ctx: dict, s1: dict, s2: dict, s3: dict, s4: dict) 
         fig2_path = plot_proposal_figure2_timely_accuracy(
             s4["rq3_summary_df"], out_dir / "figure2_timely_accuracy_cost.png"
         )
+    fig_seed_path = None
+    if not s3["multiseed_by_seed_df"].empty:
+        fig_seed_path = plot_proposal_figure_seed_stability(
+            s3["multiseed_by_seed_df"], s4["multiseed_boot_df"], out_dir / "figure_seed_stability_contrasts.png",
+            dataset_label=dataset_label,
+        )
+    fig_curve_path = None
+    if not s4["early_curve_df"].empty:
+        fig_curve_path = plot_early_exit_tradeoff_curve(
+            s4["early_curve_df"], out_dir / "figure_early_exit_tradeoff.png"
+        )
+    fig_light_path = None
+    l_rq1 = s3.get("lighting_summary_df")
+    l_rq3 = s4.get("rq3_lighting_df")
+    if (l_rq1 is not None and not l_rq1.empty) or (l_rq3 is not None and not l_rq3.empty):
+        fig_light_path = plot_lighting_day_vs_night(
+            l_rq1 if l_rq1 is not None else pd.DataFrame(),
+            l_rq3 if l_rq3 is not None else pd.DataFrame(),
+            out_dir / "figure_lighting_day_vs_night.png",
+        )
 
     summary_md = write_proposal_summary(
         out_dir,
@@ -1433,22 +2133,50 @@ def stage5_verify_and_export(ctx: dict, s1: dict, s2: dict, s3: dict, s4: dict) 
         s4["rq3_summary_df"],
         s4["boot_df"],
         meta={
+            "dataset": dataset,
+            "dataset_display_name": dataset_label,
+            "num_classes": int(cfg.get("num_classes", 43)),
+            "repo_url": p_cfg.get("repo_url", "https://github.com/ToanThinh1208/taimma-voi-defer"),
             "run_mode": cfg["run_mode"],
             "historical_commit_sha": p_cfg["historical_commit_sha"],
             "current_git_sha": ctx["provenance"]["current_git_sha"],
-            "primary_seed": int(p_cfg["primary_seed"]),
+            "manifest_source": s1["inventory_summary"].get("manifest_source", "generated_from_split_seed"),
+            "split_seed": int(p_cfg["split_seed"]),
+            "primary_seed": int(primary_seed),
+            "train_seeds": active_seeds,
+            "tie_break_seed": int(p_cfg["tie_break_seed"]),
+            "bootstrap_seed": int(p_cfg["bootstrap_seed"]),
             "primary_fusion": str(p_cfg["primary_fusion"]),
             "bootstrap_samples": int(p_cfg["bootstrap_samples"]),
         },
+        multiseed_contrasts_df=s3.get("multiseed_contrasts_df"),
+        multiseed_boot_df=s4.get("multiseed_boot_df"),
+        overlap_display_df=s3.get("table5_display_df"),
+        roi_strat_df=s3.get("roi_strat_summary_df"),
+        interaction_df=s3.get("interaction_df"),
+        horizon_df=s4.get("horizon_df"),
+        power_df=s4.get("power_df"),
+        lighting_rq1_df=l_rq1,
+        lighting_boot_df=s4.get("lighting_boot_df"),
+        day_to_night_df=s3.get("day_to_night_df"),
+        lighting_oracle_comp_df=s4.get("rq2_lighting_comp_df"),
+        lighting_rq3_horizon_df=s4.get("rq3_lighting_horizon_df"),
+        has_lighting_figure=bool(fig_light_path),
     )
     status = {
         "complete": True,
+        "dataset": dataset,
         "missing_folds": [],
+        "missing_seed_folds": [],
         "completed_folds": list(range(outer_folds)),
+        "completed_seeds": active_seeds,
         "table1_path": str(out_dir / "table1_data_split.csv"),
         "table2_path": str(out_dir / "table2_clean_accuracy.csv"),
         "figure1_path": str(fig1_path) if fig1_path else None,
         "figure2_path": str(fig2_path) if fig2_path else None,
+        "figure_seed_stability_path": str(fig_seed_path) if fig_seed_path else None,
+        "figure_early_exit_path": str(fig_curve_path) if fig_curve_path else None,
+        "figure_lighting_path": str(fig_light_path) if fig_light_path else None,
         "summary_md_path": str(summary_md),
     }
     save_json(out_dir / "status.json", status)
@@ -1513,6 +2241,7 @@ def run_posthoc_rq1_analysis(
     sensitivity_budgets=(0.05, 0.10, 0.25),
     condition: str = "clean_clean",
     group_col: str = "fold",
+    seed: int | None = None,
     save_outputs: bool = True,
 ) -> dict:
     """Run CPU post-hoc RQ1 fold-contrast, ROI-vs-Confidence overlap, and budget sensitivity tables.
@@ -1538,6 +2267,12 @@ def run_posthoc_rq1_analysis(
             "oof_tracks.parquet is required to recover exact per-fold top-k selections and ROI vs Confidence "
             "overlap counts (a saved .ipynb output alone does not preserve per-track selection masks)."
         )
+
+    if "seed" in oof_loaded.columns and oof_loaded["seed"].nunique() > 1:
+        target_seed = 17 if seed is None else int(seed)
+        if target_seed not in set(int(s) for s in oof_loaded["seed"].unique()):
+            target_seed = int(sorted(oof_loaded["seed"].unique())[0])
+        oof_loaded = oof_loaded[oof_loaded["seed"] == target_seed].copy()
 
     clean_oof = oof_loaded[oof_loaded["condition"].astype(str) == str(condition)].copy()
     if clean_oof.empty:
@@ -1590,6 +2325,7 @@ def run_posthoc_rq1_analysis(
         group_col=group_col,
     )
     roi_vs_conf_overlap_df = build_router_pair_overlap_table(pair_roi_vs_conf, group_col=group_col)
+    table5_display_df = format_table5_overlap_display(roi_vs_conf_overlap_df, group_col=group_col)
     budget_sens_contrasts_df = build_budget_sensitivity_contrasts(
         sens_loaded,
         budgets=tuple(float(b) for b in sensitivity_budgets),
@@ -1670,6 +2406,8 @@ def run_posthoc_rq1_analysis(
         "pooled_roi_introduced": _clean_int_or_float(roi_intro_total),
         "pooled_conf_fixed": _clean_int_or_float(conf_fixed_total),
         "pooled_conf_introduced": _clean_int_or_float(conf_intro_total),
+        "pooled_overlap_both_selected": int(ov_pooled["both_selected"]),
+        "pooled_overlap_only_one_side": int(ov_pooled["only_a_selected"]),
         "pooled_overlap_fixed_diff": int(ov_fixed_diff),
         "pooled_overlap_intro_diff": int(ov_intro_diff),
         "pooled_overlap_net_gain_diff": int(ov_net_diff),
@@ -1679,6 +2417,8 @@ def run_posthoc_rq1_analysis(
             and int(fc_pooled["n_tracks"]) == 1046
             and roi_minus_margin_val == -7
             and roi_minus_g0_val == 2
+            and int(ov_pooled["both_selected"]) == 83
+            and int(ov_pooled["only_a_selected"]) == 22
             and ov_fixed_diff == 1
             and ov_intro_diff == 1
             and ov_net_diff == 0
@@ -1690,19 +2430,23 @@ def run_posthoc_rq1_analysis(
         resolved_save_dir.mkdir(parents=True, exist_ok=True)
         p_fc = resolved_save_dir / "rq1_fold_contrasts.csv"
         p_ov = resolved_save_dir / "rq1_roi_vs_confidence_overlap.csv"
+        p_t5 = resolved_save_dir / "rq1_table5_overlap_display.csv"
         p_sens = resolved_save_dir / "rq1_budget_sensitivity_contrasts.csv"
         write_table(fold_contrasts_df, p_fc)
         write_table(roi_vs_conf_overlap_df, p_ov)
+        write_table(table5_display_df, p_t5)
         write_table(budget_sens_contrasts_df, p_sens)
         output_paths = {
             "rq1_fold_contrasts": str(p_fc),
             "rq1_roi_vs_confidence_overlap": str(p_ov),
+            "rq1_table5_overlap_display": str(p_t5),
             "rq1_budget_sensitivity_contrasts": str(p_sens),
         }
 
     return {
         "fold_contrasts_df": fold_contrasts_df,
         "roi_vs_conf_overlap_df": roi_vs_conf_overlap_df,
+        "table5_display_df": table5_display_df,
         "budget_sens_contrasts_df": budget_sens_contrasts_df,
         "pair_roi_vs_conf": pair_roi_vs_conf,
         "checks": checks,
@@ -1723,7 +2467,12 @@ def run_proposal_all(
     pilot_manifest_path=None,
     pilot_ids_sha: str | None = None,
     allow_unverified_pilot: bool = False,
+    reconstruct_pilot_from_legacy_seed: bool = False,
     device_str: str | None = None,
+    train_seeds: list[int] | None = None,
+    locked_manifest_path=None,
+    reuse_seed17_dir=None,
+    enforce_seed17_regression: bool | None = None,
 ) -> dict:
     """Execute the full 6-stage proposal pipeline end-to-end."""
     ctx = stage0_setup_and_provenance(
@@ -1736,7 +2485,12 @@ def run_proposal_all(
         pilot_manifest_path=pilot_manifest_path,
         pilot_ids_sha=pilot_ids_sha,
         allow_unverified_pilot=allow_unverified_pilot,
+        reconstruct_pilot_from_legacy_seed=reconstruct_pilot_from_legacy_seed,
         device_str=device_str,
+        train_seeds=train_seeds,
+        locked_manifest_path=locked_manifest_path,
+        reuse_seed17_dir=reuse_seed17_dir,
+        enforce_seed17_regression=enforce_seed17_regression,
     )
     s1 = stage1_inventory_pilot_and_lock(ctx)
     s2 = stage2_pilot_replay_and_train_folds(ctx, s1)
@@ -1749,13 +2503,14 @@ def run_proposal_all(
 def _main():
     parser = argparse.ArgumentParser(description="TAIMMA GTSRB proposal fold worker / runner")
     parser.add_argument("--worker-fold", type=int, default=None)
+    parser.add_argument("--worker-seed", type=int, default=None)
     parser.add_argument("--work-dir", default=None)
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     if args.worker_fold is not None:
         if not args.work_dir:
             raise ValueError("--work-dir is required with --worker-fold")
-        run_fold_worker(Path(args.work_dir), int(args.worker_fold), str(args.device))
+        run_fold_worker(Path(args.work_dir), int(args.worker_fold), str(args.device), seed=args.worker_seed)
 
 
 if __name__ == "__main__":

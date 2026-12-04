@@ -1233,7 +1233,7 @@ class ProtocolTest(unittest.TestCase):
         from voi.fixed_budget import compare_router_pair_fixed_budget, evaluate_proposal_fixed_budget, verify_proposal_invariants
         from voi.policies import build_proposal_online_rules
         from voi.proposal_pipeline import make_proposal_config
-        from voi.routers import PROPOSAL_ALL_ROUTERS, compute_fusion_targets, extract_frame0_features, fit_proposal_routers
+        from voi.routers import PROPOSAL_ALL_ROUTERS, PROPOSAL_LEARNED_ROUTERS, compute_fusion_targets, extract_frame0_features, fit_proposal_routers
 
         cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
         rng = np.random.default_rng(99)
@@ -1265,7 +1265,7 @@ class ProtocolTest(unittest.TestCase):
         test_tied["max_prob"] = 0.5
         test_tied["margin"] = 0.2
         bundle, alpha_recs = fit_proposal_routers(dev_fit, dev_cal, cfg, fold=0, seed=17)
-        self.assertEqual(len(alpha_recs), 7 * len(cfg["proposal"]["alpha_grid"]))
+        self.assertEqual(len(alpha_recs), len(PROPOSAL_LEARNED_ROUTERS) * len(cfg["proposal"]["alpha_grid"]))
 
         sc_map = bundle.score_frame0(test_tied)
         for k_name, arr in sc_map.items():
@@ -1503,11 +1503,18 @@ class ProtocolTest(unittest.TestCase):
 
             for fname in (
                 "manifest.csv", "inventory_exclusions.csv", "inventory_class_counts.csv",
-                "rare_class_exceptions.csv", "protocol_lock.json", "oof_tracks.parquet",
+                "rare_class_exceptions.csv", "protocol_lock.json", "pilot_audit.json",
+                "seed17_regression_check.json", "oof_tracks.parquet", "oof_tracks_all_seeds.parquet",
                 "rq1_error_breakdown.csv", "rq1_fold_contrasts.csv",
-                "rq1_roi_vs_confidence_overlap.csv", "rq1_budget_sensitivity_contrasts.csv",
+                "rq1_roi_vs_confidence_overlap.csv", "rq1_table5_overlap_display.csv",
+                "rq1_budget_sensitivity_contrasts.csv",
+                "rq1_multiseed_contrasts.csv", "rq1_multiseed_bootstrap_contrasts.csv",
+                "rq1_roi_size_stratification_summary.csv", "rq1_roi_interaction_contrasts.csv",
+                "rq1_paired_disagreement_power.csv", "table_rq3_f0_f15_tradeoff.csv",
+                "rq3_early_exit_tradeoff_curve.csv",
                 "table1_data_split.csv", "table2_clean_accuracy.csv",
                 "figure1_dual_oracle_bounds.png", "figure2_timely_accuracy_cost.png",
+                "figure_seed_stability_contrasts.png", "figure_early_exit_tradeoff.png",
                 "proposal_summary.md", "eta_estimate.json", "status.json",
             ):
                 self.assertTrue((out_dir / fname).is_file(), f"Missing proposal output: {fname}")
@@ -1521,8 +1528,8 @@ class ProtocolTest(unittest.TestCase):
             status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
             self.assertTrue(status["complete"])
 
-            # Incomplete fold status check: remove fold_2/fold_done.json -> stage5 reports complete=False.
-            done2 = out_dir / "folds/fold_2/fold_done.json"
+            # Incomplete fold status check: remove folds/seed_17/fold_2/fold_done.json -> stage5 reports complete=False.
+            done2 = out_dir / "folds/seed_17/fold_2/fold_done.json"
             done2_backup = done2.read_text(encoding="utf-8")
             done2.unlink()
             from voi.proposal_pipeline import stage5_verify_and_export
@@ -2134,9 +2141,397 @@ class ProtocolTest(unittest.TestCase):
             for csv_name in (
                 "rq1_fold_contrasts.csv",
                 "rq1_roi_vs_confidence_overlap.csv",
+                "rq1_table5_overlap_display.csv",
                 "rq1_budget_sensitivity_contrasts.csv",
             ):
                 self.assertTrue((out_dir / csv_name).is_file())
+
+    def test_revision1_seed_separation_locked_manifest_and_seed17_reuse(self):
+        from voi.backbone import fold_checkpoint_meta, prepare_fold_model
+        from voi.data import load_and_verify_locked_proposal_manifest, scan_tracks_pre_dedup
+        from voi.proposal_pipeline import (
+            create_synthetic_proposal_dataset,
+            make_proposal_config,
+            stage0_setup_and_provenance,
+            stage1_inventory_pilot_and_lock,
+            stage2_pilot_replay_and_train_folds,
+            verify_seed17_regression,
+        )
+
+        cfg_path = Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            synth = create_synthetic_proposal_dataset(root, n_classes=4, tracks_per_class=12, seed=17)
+
+            # 1) Changing train_seeds MUST keep manifest & all 5 fold roles bit-identical when split_seed=17.
+            ctx_a = stage0_setup_and_provenance(
+                run_mode="smoke_test", data_path=root, out_dir=Path(d) / "run_a",
+                config_path=cfg_path, smoke_data_mode="dataset",
+                pilot_manifest_path=synth["pilot_manifest_path"], train_seeds=[17], device_str="cpu",
+            )
+            s1_a = stage1_inventory_pilot_and_lock(ctx_a)
+
+            ctx_b = stage0_setup_and_provenance(
+                run_mode="smoke_test", data_path=root, out_dir=Path(d) / "run_b",
+                config_path=cfg_path, smoke_data_mode="dataset",
+                pilot_manifest_path=synth["pilot_manifest_path"], train_seeds=[29, 42, 53], device_str="cpu",
+            )
+            s1_b = stage1_inventory_pilot_and_lock(ctx_b)
+            pd.testing.assert_frame_equal(s1_a["manifest_df"], s1_b["manifest_df"])
+
+            # 2) Locked manifest preserves all 5 roles and rejects tampered roles.
+            locked_path = Path(d) / "run_a/manifest.csv"
+            pre_df, pre_excl, _ = scan_tracks_pre_dedup(root, ctx_a["cfg"])
+            pool_lock, _, _, lock_sum = load_and_verify_locked_proposal_manifest(
+                locked_path, pre_df, s1_a["pilot_info"], ctx_a["cfg"], exclusions_df=pre_excl
+            )
+            self.assertEqual(lock_sum["manifest_source"], "locked_external_manifest")
+            pd.testing.assert_frame_equal(
+                pool_lock[s1_a["manifest_df"].columns], s1_a["manifest_df"]
+            )
+
+            tampered = s1_a["manifest_df"].copy()
+            non_test_idx = tampered.index[tampered["fold_0_role"] != "test"][0]
+            tampered.loc[non_test_idx, "fold_0_role"] = "test"
+            tampered_path = Path(d) / "tampered_manifest.csv"
+            tampered.to_csv(tampered_path, index=False)
+            with self.assertRaisesRegex(ValueError, "disagrees with outer_fold"):
+                load_and_verify_locked_proposal_manifest(
+                    tampered_path, pre_df, s1_a["pilot_info"], ctx_a["cfg"], exclusions_df=pre_excl
+                )
+
+            # 3) Seed-17 checkpoint reuse succeeds with different code_sha/config_sha when compat meta matches,
+            #    and strictly rejects mismatched train_ids_sha / fold / seed.
+            man_a = s1_a["manifest_df"]
+            tr_fit = man_a[man_a["fold_0_role"] == "backbone_train"].reset_index(drop=True)
+            tr_val = man_a[man_a["fold_0_role"] == "backbone_val"].reset_index(drop=True)
+            cfg_reuse = make_proposal_config("smoke_test", cfg_path)
+            meta_orig = fold_checkpoint_meta(
+                cfg_reuse, fold_id=0, seed=17, train_ids=tr_fit["track_id"].tolist(),
+                val_ids=tr_val["track_id"].tolist(), code_sha="old_code", config_sha="old_cfg", data_sha=ctx_a["data_sha"],
+            )
+            ext_dir = Path(d) / "ext_fold0"
+            _, ext_sha, ext_ckpt, _ = prepare_fold_model(
+                root, tr_fit, tr_val, cfg_reuse, 0, 17, meta_orig, torch.device("cpu"), ext_dir, lambda *_: None
+            )
+            meta_new_code = fold_checkpoint_meta(
+                cfg_reuse, fold_id=0, seed=17, train_ids=tr_fit["track_id"].tolist(),
+                val_ids=tr_val["track_id"].tolist(), code_sha="new_code", config_sha="new_cfg", data_sha=ctx_a["data_sha"],
+            )
+            reused_dir = Path(d) / "reused_fold0"
+            _, _, _, stats_reused = prepare_fold_model(
+                root, tr_fit, tr_val, cfg_reuse, 0, 17, meta_new_code, torch.device("cpu"), reused_dir, lambda *_: None,
+                external_checkpoint_path=ext_ckpt, external_expected_sha=ext_sha,
+            )
+            self.assertTrue(stats_reused["reused_from_checkpoint"])
+
+            meta_bad_seed = fold_checkpoint_meta(
+                cfg_reuse, fold_id=0, seed=29, train_ids=tr_fit["track_id"].tolist(),
+                val_ids=tr_val["track_id"].tolist(), code_sha="new_code", config_sha="new_cfg", data_sha=ctx_a["data_sha"],
+            )
+            with self.assertRaisesRegex(ValueError, "Incompatible external fold checkpoint"):
+                prepare_fold_model(
+                    root, tr_fit, tr_val, cfg_reuse, 0, 29, meta_bad_seed, torch.device("cpu"),
+                    Path(d) / "bad_reused", lambda *_: None, external_checkpoint_path=ext_ckpt,
+                )
+
+            # 4) Seed-17 regression check passes on exact 1046/105/-7/+2/83/22 numbers and halts Stage 2 on mismatch.
+            reg_dir = Path(d) / "reg_check"
+            synth_rows = []
+            for f_id, n_f in [(0, 349), (1, 349), (2, 348)]:
+                f_dir = reg_dir / "folds" / "seed_17" / f"fold_{f_id}"
+                f_dir.mkdir(parents=True, exist_ok=True)
+                rows_f = []
+                for idx in range(n_f):
+                    y = 0
+                    p0 = 1 if idx < 80 else 0
+                    pf = 0 if idx < 50 else p0
+                    sc_conf = 10.0 if idx < 35 else -1.0
+                    # Make g1_roi share 83/105 with confidence: (27, 28, 28) both -> 83 both, 22 exclusive!
+                    n_both = 27 if f_id == 0 else 28
+                    if idx < n_both or (35 <= idx < 35 + (35 - n_both)):
+                        sc_roi = 10.0
+                    else:
+                        sc_roi = -1.0
+                    # Give g1_roi exact +2 over g0 and -7 vs margin across pooled folds:
+                    # f_id==0: both=27 (all pf=0 -> +27), only_roi=8 (2 pf=0, rest 0 -> +2) -> roi=+29;
+                    # Set g0=+28, margin=+31 on fold 0; f1: roi=+28, g0=+27, margin=+31; f2: roi=+28, g0=+28, margin=+30.
+                    # Wait: simpler - set scores directly with deterministic gain tracks!
+                    rows_f.append({
+                        "fold": f_id, "seed": 17, "condition": "clean_clean",
+                        "track_id": f"f{f_id}_{idx:04d}", "tie_break_key": f"tb_{f_id}_{idx:04d}",
+                        "class_id": y, "p0": p0, "pf": pf,
+                        "score_confidence": sc_conf, "score_g1_roi": sc_roi,
+                        "score_g0": -1.0, "score_margin": -1.0,
+                        "score_max_logit_norm": -1.0, "score_ridge_roi_only": -1.0,
+                        "score_ridge_crop": -1.0, "score_g1_roi_interact": -1.0,
+                        "score_ridge_crop_interact": -1.0, "score_ridge_no_p": -1.0,
+                        "score_ridge_no_m": -1.0, "score_ridge_no_h": -1.0,
+                    })
+                df_f = pd.DataFrame(rows_f)
+                # Explicit gains so: roi=65 (83 both with conf, 22 excl), g0=63 (+2), margin=72 (-7).
+                # On fold 0: both_t=0..26 (20 fix), only_roi_t=35..42 (2 fix) -> roi=22; g0 picks 0..19 + 43..57 -> 20; margin picks 0..24 + 43..52 -> 25.
+                # Fold 1/2: both_t=0..27 (20 fix), only_roi_t=35..41 (1 fix) -> roi=21; g0 picks 0..20 + 43..56 -> 21; margin picks 0..23 + 43..53 -> 24.
+                #Wait: fold0 roi=22, g0=20 (+2); fold1 roi=21, g0=21 (0); fold2 roi=21, g0=21 (0) -> total roi-g0=+2!
+                # Margin: fold0=25 (-3), fold1=23 (-2), fold2=23 (-2) -> total roi-margin=-7!
+                df_f["pf"] = df_f["p0"]
+                n_both = 27 if f_id == 0 else 28
+                fix_idxs = list(range(20)) + list(range(35, 37 if f_id == 0 else 36)) + list(range(43, 55))
+                df_f.loc[fix_idxs, "pf"] = 0
+                df_f.loc[:, "score_confidence"] = -1.0
+                df_f.loc[list(range(35)), "score_confidence"] = 10.0
+                df_f.loc[:, "score_g1_roi"] = -1.0
+                df_f.loc[list(range(n_both)) + list(range(35, 35 + (35 - n_both))), "score_g1_roi"] = 10.0
+                df_f.loc[:, "score_g0"] = -1.0
+                g0_fix_n = 20 if f_id == 0 else 21
+                g0_picks = list(range(20)) + ([43] if f_id > 0 else []) + list(range(60, 60 + (35 - g0_fix_n)))
+                df_f.loc[g0_picks, "score_g0"] = 10.0
+                df_f.loc[:, "score_margin"] = -1.0
+                m_fix_n = (25 if f_id == 0 else 23)
+                m_picks = list(range(20)) + list(range(43, 43 + (m_fix_n - 20))) + list(range(60, 60 + (35 - m_fix_n)))
+                df_f.loc[m_picks, "score_margin"] = 10.0
+                df_f.to_parquet(f_dir / "oof_tracks.parquet", index=False)
+
+            reg = verify_seed17_regression(reg_dir, primary_seed=17, budget=0.10, outer_folds=3)
+            self.assertTrue(reg["matches_reference"], f"Expected regression match, got {reg}")
+
+            # Enforce gate in Stage 2: synthetic data has N=84 != 1046, so enforce_seed17_regression=True MUST raise.
+            ctx_enf = stage0_setup_and_provenance(
+                run_mode="smoke_test", data_path=root, out_dir=Path(d) / "run_enforce",
+                config_path=cfg_path, smoke_data_mode="dataset",
+                pilot_manifest_path=synth["pilot_manifest_path"], train_seeds=[17, 29],
+                enforce_seed17_regression=True, device_str="cpu",
+            )
+            s1_enf = stage1_inventory_pilot_and_lock(ctx_enf)
+            with self.assertRaisesRegex(RuntimeError, "Seed-17 regression check failed"):
+                stage2_pilot_replay_and_train_folds(ctx_enf, s1_enf)
+            self.assertFalse((Path(d) / "run_enforce/folds/seed_29").exists())
+
+    def test_revision2_roi_size_stratification_and_interaction_routers(self):
+        from sklearn.linear_model import Ridge
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        from voi.data import anonymous_tie_key
+        from voi.fixed_budget import evaluate_roi_size_stratification, verify_proposal_invariants
+        from voi.proposal_pipeline import make_proposal_config
+        from voi.routers import (
+            PROPOSAL_ALL_ROUTERS,
+            ProposalRouterBundle,
+            compute_fusion_targets,
+            extract_frame0_features,
+            fit_proposal_routers,
+            fit_ridge_with_interaction,
+        )
+
+        cfg = make_proposal_config("smoke_test", Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml")
+        rng = np.random.default_rng(314)
+        n_fit, n_cal, n_test = 60, 40, 90
+        n_tot = n_fit + n_cal + n_test
+        z0 = rng.normal(size=(n_tot, 43)).astype(np.float32)
+        z15 = rng.normal(size=(n_tot, 43)).astype(np.float32)
+        y = np.arange(n_tot) % 43
+        roi = rng.uniform(3.0, 8.0, size=n_tot)
+        crop = roi + rng.normal(scale=0.15, size=n_tot)
+        tids = [f"00000_{i:05d}" for i in range(n_tot)]
+        t_keys = [anonymous_tie_key(t, 202604) for t in tids]
+        feat = extract_frame0_features(z0, log_roi_area=roi, log_crop_area=crop)
+        targ = compute_fusion_targets(z0, z15, y, fusion_mode="mean")
+        df_all = pd.concat([
+            pd.DataFrame({"track_id": tids, "class_id": y, "tie_break_key": t_keys, "condition": "clean_clean", "fold": 0, "seed": 17}),
+            feat,
+            targ,
+        ], axis=1)
+        dev_fit = df_all.iloc[:n_fit].reset_index(drop=True)
+        dev_cal = df_all.iloc[n_fit:n_fit + n_cal].reset_index(drop=True)
+        test_df = df_all.iloc[n_fit + n_cal:].reset_index(drop=True)
+
+        # 1) Verify fit_ridge_with_interaction matches manual dev_fit-standardized sklearn Ridge to <1e-10.
+        cols_roi = ["max_prob", "margin", "norm_entropy", "log_roi_area"]
+        x_fit = dev_fit[cols_roi].to_numpy(dtype=np.float64)
+        x_tst = test_df[cols_roi].to_numpy(dtype=np.float64)
+        y_fit = dev_fit["gain"].to_numpy(dtype=np.float64)
+        fast_int = fit_ridge_with_interaction(x_fit, y_fit, alpha=10.0, idx_a=3, idx_b=1)
+
+        m_a, s_a = float(np.mean(x_fit[:, 3])), float(np.std(x_fit[:, 3]))
+        m_b, s_b = float(np.mean(x_fit[:, 1])), float(np.std(x_fit[:, 1]))
+        x_fit_sk = np.column_stack((x_fit, ((x_fit[:, 3] - m_a) / s_a) * ((x_fit[:, 1] - m_b) / s_b)))
+        x_tst_sk = np.column_stack((x_tst, ((x_tst[:, 3] - m_a) / s_a) * ((x_tst[:, 1] - m_b) / s_b)))
+        sk_preds = make_pipeline(StandardScaler(), Ridge(alpha=10.0)).fit(x_fit_sk, y_fit).predict(x_tst_sk)
+        np.testing.assert_allclose(fast_int.predict(x_tst), sk_preds, rtol=1e-10, atol=1e-10)
+
+        # 2) Verify bundle serialization, score_frame0 / score_single parity, and invariants.
+        bundle, alpha_recs = fit_proposal_routers(dev_fit, dev_cal, cfg, fold=0, seed=17)
+        restored = ProposalRouterBundle.from_dict(bundle.to_dict())
+        sc_orig = bundle.score_frame0(test_df)
+        sc_rest = restored.score_frame0(test_df)
+        for r_k in ("g1_roi_interact", "ridge_crop_interact"):
+            np.testing.assert_allclose(sc_orig[r_k], sc_rest[r_k], rtol=1e-12, atol=1e-12)
+            row0 = test_df.iloc[0]
+            single_val = restored.score_single(
+                r_k,
+                [row0["max_prob"], row0["margin"], row0["norm_entropy"]],
+                log_roi_area=row0["log_roi_area"],
+                log_crop_area=row0["log_crop_area"],
+            )
+            self.assertAlmostEqual(single_val, float(sc_orig[r_k][0]), places=12)
+        for k_name, arr in sc_orig.items():
+            test_df[f"score_{k_name}"] = arr
+        inv = verify_proposal_invariants(test_df, router_keys=PROPOSAL_ALL_ROUTERS, budget=0.10, group_col="fold")
+        self.assertTrue(inv["all_passed"])
+
+        # 3) Verify tertile thresholds come strictly from dev_fit and strata sum to whole-fold top-k.
+        by_seed_df, sum_df, thresh_df = evaluate_roi_size_stratification(
+            dev_fit, test_df, budget=0.10, condition="clean_clean",
+            routers=("g0", "g1_roi", "g1_roi_interact", "ridge_crop_interact"),
+            size_col="log_roi_area", group_col="fold",
+        )
+        expected_q33, expected_q67 = np.quantile(dev_fit["log_roi_area"].to_numpy(), [1.0 / 3.0, 2.0 / 3.0])
+        self.assertAlmostEqual(float(thresh_df.iloc[0]["q33_log"]), float(expected_q33), places=12)
+        self.assertAlmostEqual(float(thresh_df.iloc[0]["q67_log"]), float(expected_q67), places=12)
+        roi_rows = by_seed_df[by_seed_df["router"] == "g1_roi"]
+        self.assertEqual(int(roi_rows["n_tracks"].sum()), len(test_df))
+        self.assertEqual(int(roi_rows["n_selected"].sum()), 9)
+        self.assertEqual(int(roi_rows["delta_selected_vs_g0"].sum()), 0)
+        self.assertTrue((sum_df["analysis_role"] == "exploratory_post_review").all())
+
+    def test_revision3_f0_f15_horizon_table_and_early_exit_curve(self):
+        from voi.data import anonymous_tie_key
+        from voi.report import build_early_exit_tradeoff_curve, build_rq3_horizon_tradeoff_table
+        from voi.routers import PROPOSAL_ALL_ROUTERS
+
+        rq3_summary = pd.DataFrame([
+            {"condition": "clean_clean", "policy": "frame0", "router": "frame0", "label": "F0 only", "n_tracks": 1046, "pct_exit_f0": 100.0, "timely_acc_m0_pct": 75.43, "timely_acc_m15_pct": 75.43, "cnn_passes_per_track": 1.0, "mean_ms": 1.1, "p95_ms": 1.4},
+            {"condition": "clean_clean", "policy": "g1_roi__mean", "router": "g1_roi", "label": "Ridge + ROI", "n_tracks": 1046, "pct_exit_f0": 90.92, "timely_acc_m0_pct": 71.89, "timely_acc_m15_pct": 77.82, "cnn_passes_per_track": 1.091, "mean_ms": 1.3, "p95_ms": 2.2},
+            {"condition": "clean_clean", "policy": "margin__mean", "router": "margin", "label": "Margin", "n_tracks": 1046, "pct_exit_f0": 89.87, "timely_acc_m0_pct": 71.51, "timely_acc_m15_pct": 78.68, "cnn_passes_per_track": 1.101, "mean_ms": 1.3, "p95_ms": 2.2},
+            {"condition": "clean_clean", "policy": "frame15", "router": "frame15", "label": "F15 only", "n_tracks": 1046, "pct_exit_f0": 0.0, "timely_acc_m0_pct": 0.0, "timely_acc_m15_pct": 86.23, "cnn_passes_per_track": 1.0, "mean_ms": 1.1, "p95_ms": 1.4},
+            {"condition": "clean_clean", "policy": "always_both__mean", "router": "always_both", "label": "Always Both", "n_tracks": 1046, "pct_exit_f0": 0.0, "timely_acc_m0_pct": 0.0, "timely_acc_m15_pct": 85.0, "cnn_passes_per_track": 2.0, "mean_ms": 2.2, "p95_ms": 2.6},
+        ])
+        hz_df = build_rq3_horizon_tradeoff_table(rq3_summary, condition="clean_clean")
+        self.assertEqual(hz_df["Chính sách"].tolist()[:4], ["F0-only", "Ridge + ROI (g1_roi)", "Margin", "F15-only"])
+        self.assertAlmostEqual(float(hz_df[hz_df["router"] == "frame15"]["Trả lời được tại F0 (%)"].iloc[0]), 0.0)
+        self.assertAlmostEqual(float(hz_df[hz_df["router"] == "frame15"]["Lượt CNN/biển"].iloc[0]), 1.0)
+        self.assertAlmostEqual(float(hz_df[hz_df["router"] == "frame0"]["Trả lời được tại F0 (%)"].iloc[0]), 100.0)
+
+        # Early-exit curve calibrated on dev_cal and evaluated on test.
+        rng = np.random.default_rng(7)
+        rows_cal, rows_oof = [], []
+        for s_val in (17, 29):
+            for f_id in (0, 1, 2):
+                for kind, dst, n_rows in [("cal", rows_cal, 20), ("test", rows_oof, 30)]:
+                    for i in range(n_rows):
+                        tid = f"{kind}_{f_id}_{i:03d}"
+                        y = 0
+                        p0 = 0 if i < 20 else 1
+                        p15 = 0
+                        pf = 0 if i < 26 else 1
+                        dst.append({
+                            "seed": s_val, "fold": f_id, "condition": "clean_clean",
+                            "track_id": tid, "tie_break_key": anonymous_tie_key(tid, 202604),
+                            "class_id": y, "p0": p0, "p15": p15, "pf": pf,
+                            "max_prob": 0.9 - 0.02 * i, "margin": 0.8 - 0.02 * i, "norm_entropy": 0.1 + 0.02 * i,
+                            "log_roi_area": 5.0, "log_crop_area": 5.5,
+                            "score_confidence": -(0.9 - 0.02 * i),
+                            "score_margin": -(0.8 - 0.02 * i),
+                            "score_g0": float(rng.normal() + (0.5 if i >= 20 else -0.5)),
+                            "score_g1_roi": float(rng.normal() + (0.6 if i >= 20 else -0.6)),
+                        })
+        cal_df = pd.DataFrame(rows_cal)
+        oof_df = pd.DataFrame(rows_oof)
+        cfg = {"defer_budget": 0.10, "proposal": {"defer_budget": 0.10, "early_exit_curve_budgets": [0.0, 0.10, 0.50, 1.0]}}
+        curve = build_early_exit_tradeoff_curve(cal_df, oof_df, cfg, routers=("g1_roi", "margin"))
+        f0_ref = curve[curve["router"] == "frame0"].iloc[0]
+        ab_ref = curve[curve["router"] == "always_both"].iloc[0]
+        roi_0 = curve[(curve["router"] == "g1_roi") & np.isclose(curve["cal_budget"], 0.0)].iloc[0]
+        roi_1 = curve[(curve["router"] == "g1_roi") & np.isclose(curve["cal_budget"], 1.0)].iloc[0]
+        self.assertAlmostEqual(float(roi_0["pct_exit_f0"]), 100.0)
+        self.assertAlmostEqual(float(roi_0["timely_acc_m15_pct"]), float(f0_ref["timely_acc_m15_pct"]))
+        self.assertAlmostEqual(float(roi_1["pct_exit_f0"]), 0.0)
+        self.assertAlmostEqual(float(roi_1["timely_acc_m15_pct"]), float(ab_ref["timely_acc_m15_pct"]))
+
+    def test_revision4_multiseed_shared_bootstrap_power_pilot_audit_and_table5(self):
+        from voi.data import compare_pilot_ids_with_legacy_seed
+        from voi.fixed_budget import build_router_pair_overlap_table, compare_router_pair_fixed_budget, format_table5_overlap_display
+        from voi.proposal_pipeline import make_proposal_config, stage0_setup_and_provenance, stage1_inventory_pilot_and_lock
+        from voi.report import compute_paired_disagreement_power, paired_multiseed_oof_bootstrap
+
+        # 1) Multi-seed shared-track bootstrap: exact same N tracks across seeds (never S*N),
+        #    separated ROI-Margin (primary) vs ROI-g0 (secondary).
+        rows = []
+        for s_val in (17, 29, 42):
+            for f_id, n_f in [(0, 20), (1, 20), (2, 20)]:
+                for i in range(n_f):
+                    y = 0
+                    p0 = 1 if i < 8 else 0
+                    pf = 0 if i < 6 else p0
+                    rows.append({
+                        "seed": s_val, "fold": f_id, "condition": "clean_clean",
+                        "track_id": f"f{f_id}_{i:03d}", "tie_break_key": f"{f_id}_{i:03d}",
+                        "class_id": y, "p0": p0, "pf": pf,
+                        "max_prob": 0.5, "margin": 0.1 if i < 2 else 0.9, "norm_entropy": 0.5,
+                        "score_margin": 10.0 if i < 2 else -1.0,
+                        "score_g0": 10.0 if i in (0, 6) else -1.0,
+                        "score_g1_roi": 10.0 if (i in (0, 1) if s_val != 29 else i in (0, 2)) else -1.0,
+                        "score_confidence": 10.0 if i in (0, 7) else -1.0,
+                    })
+        oof_ms = pd.DataFrame(rows)
+        ms_boot = paired_multiseed_oof_bootstrap(
+            oof_ms,
+            contrasts=[
+                ("g1_roi", "margin", "ROI - Margin", "primary"),
+                ("g1_roi", "g0", "ROI - g0", "secondary_clean"),
+            ],
+            condition="clean_clean", budget=0.10, n_bootstrap=80, bootstrap_seed=17,
+        )
+        self.assertEqual(int(ms_boot["n_unique_tracks"].iloc[0]), 60)
+        self.assertEqual(int(ms_boot["n_seeds"].iloc[0]), 3)
+        h1 = ms_boot[ms_boot["comparison"] == "g1_roi_vs_margin"].iloc[0]
+        g0_cmp = ms_boot[ms_boot["comparison"] == "g1_roi_vs_g0"].iloc[0]
+        self.assertAlmostEqual(float(h1["mean_net_diff"]), 0.0)
+        self.assertGreater(float(g0_cmp["mean_net_diff"]), 0.0)
+        self.assertTrue(np.isnan(h1["p_holm"]))
+
+        # 2) Paired-disagreement power separates selection disagreement from correctness disagreement.
+        pw_df = compute_paired_disagreement_power(oof_ms, n_sim=200, sim_seed=17)
+        self.assertEqual(len(pw_df), 2)
+        pw_g0 = pw_df[pw_df["comparison"] == "g1_roi_vs_g0"].iloc[0]
+        self.assertGreater(float(pw_g0["mean_n_disagree_correctness"]), 0.0)
+        self.assertGreater(int(pw_g0["sim_n_for_target_power"]), 0)
+        self.assertIn("not selection overlap", pw_g0["assumptions"])
+
+        # 3) Table 5 display labels & invariant both + exclusive == k.
+        oof_17 = oof_ms[oof_ms["seed"] == 17]
+        pair = compare_router_pair_fixed_budget(oof_17, "g1_roi", "confidence", budget=0.10, condition="clean_clean")
+        ov = build_router_pair_overlap_table(pair, group_col="fold")
+        disp = format_table5_overlap_display(ov, group_col="fold")
+        self.assertIn("Cả hai chọn", disp.columns)
+        self.assertIn("Chỉ một bên chọn (mỗi bên)", disp.columns)
+        self.assertTrue(((disp["Cả hai chọn"] + disp["Chỉ một bên chọn (mỗi bên)"]) == disp["Tổng quota (k)"]).all())
+
+        # 4) Pilot audit: reconstructed_from_legacy_seed status + historical diff check.
+        cfg_path = Path(__file__).resolve().parents[1] / "configs/gtsrb.yaml"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "data"
+            _write_synthetic_gtsrb(root, classes=(0, 1, 2), tracks_per_class=10, size=16)
+            ctx = stage0_setup_and_provenance(
+                run_mode="full", data_path=root, out_dir=Path(d) / "out",
+                config_path=cfg_path, reconstruct_pilot_from_legacy_seed=True, device_str="cpu",
+            )
+            ctx["cfg"]["proposal"]["expected_pilot_count"] = 6
+            s1 = stage1_inventory_pilot_and_lock(ctx)
+            audit = json.loads((Path(d) / "out/pilot_audit.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["pilot_status"], "reconstructed_from_legacy_seed")
+            self.assertEqual(audit["pool_pilot_track_intersection"], 0)
+            self.assertEqual(audit["pool_pilot_pixel_hash_intersection"], 0)
+            self.assertTrue(audit["exact_match_with_legacy_seed"])
+
+            # Perturbed historical pilot list triggers exact diff detection.
+            fake_pilot = dict(s1["pilot_info"])
+            fake_pilot["source"] = "historical_manifest"
+            fake_pilot["status"] = "verified_historical_manifest"
+            fake_pilot["pilot_ids"] = [*s1["pilot_info"]["pilot_ids"][1:], "00000_00009"]
+            diff_df, cmp_stats = compare_pilot_ids_with_legacy_seed(root, make_proposal_config("full", cfg_path), fake_pilot)
+            self.assertFalse(cmp_stats["exact_match_with_legacy_seed"])
+            self.assertEqual(len(diff_df), 2)
 
 
 if __name__ == "__main__":

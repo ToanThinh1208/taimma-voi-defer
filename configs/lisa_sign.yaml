@@ -1,0 +1,107 @@
+seeds: [17, 29, 42]
+split_seed: 17
+dataset: lisa_sign
+dev_fit_fraction: 0.15
+dev_cal_fraction: 0.15
+eval_fraction: 0.20
+train_val_fraction: 0.15
+image_size: 64
+crop: bbox
+bbox_pad_ratio: 0.10
+normalize_mean: [0.485, 0.456, 0.406]
+normalize_std: [0.229, 0.224, 0.225]
+fusion: mean_logits
+fusion_modes: [mean, max_conf, conf_weighted, entropy_weighted]
+primary_fusion: mean
+tau_grid: [0.5, 1.0, 2.0, 4.0, 8.0]
+tau_tune_scope: always_both
+early_stop_oracle: false
+include_legacy_policies: false
+corruption_version: pil-v2
+gaussian_radius: 1.6
+motion_width: 5
+epochs: 100
+early_stopping_patience: 8
+batch_size: 32
+learning_rate: 0.0003
+weight_decay: 0.0001
+train_augment: true
+label_smoothing: 0.05
+amp: true
+imagenet: true
+folds: 3
+ridge_alpha: 1.0
+alpha_grid: [0.1, 1.0, 10.0, 100.0]
+cost_per_ms: 0.001
+lambda_grid: [0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.10, 0.12, 0.15]
+acquire_budget: 0.10
+defer_budget: 0.10
+sensitivity_budgets: [0.05, 0.10, 0.15, 0.25]
+local_contrast_window: 7
+bootstrap_samples: 10000
+profile_tracks: 32
+cal_timing_repeats: 3
+online_warmup: 5
+hours: 10
+report_reserve_hours: 1
+optional_throughput: true
+
+lisa:
+  min_frame_gap: 3
+  target_frame_gap: 10
+  min_tracks_per_class: 6
+  exclude_on_another_road: true
+  exclude_occluded: false
+  min_roi_side_px: 4
+
+proposal:
+  dataset: "lisa_sign"
+  dataset_display_name: "LISA Traffic Sign"
+  require_pilot_exclusion: false
+  repo_url: "https://github.com/ToanThinh1208/taimma-voi-defer"
+  historical_commit_sha: "054b63227295ec4118e7765836a35896b1d74fea"
+  baseline_git_sha: "e357f23906ac1623b1a6ab7634814ee2534a0747"
+  outer_folds: 3
+  outer_split_group_by: "frame_cluster"
+  inner_split_group_by: "frame_cluster"
+  split_seed: 17
+  primary_seed: 17
+  train_seeds: [17, 29, 42, 53, 71]
+  train_seeds_smoke: [17, 29]
+  tie_break_seed: 202604
+  bootstrap_seed: 17
+  rq3_online_seeds: [17]
+  inner_backbone_fraction: 0.70
+  inner_dev_fit_fraction: 0.15
+  inner_dev_cal_fraction: 0.15
+  train_val_fraction: 0.15
+  primary_fusion: "mean"
+  defer_budget: 0.10
+  clean_sensitivity_budgets: [0.05, 0.10, 0.25]
+  early_exit_curve_budgets: [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.0]
+  alpha_grid: [0.1, 1.0, 10.0, 100.0]
+  alpha_tie_rule: "smallest_alpha"
+  bootstrap_samples_full: 10000
+  bootstrap_samples_smoke: 100
+  practical_margin_pp: 1.0
+  power_target_pp: 1.0
+  power_sim_draws_full: 5000
+  power_sim_draws_smoke: 400
+  dev_conditions:
+    clean_clean: ["clean", "clean"]
+  eval_conditions_full:
+    clean_clean: ["clean", "clean"]
+    blur_clean: ["gaussian", "clean"]
+    clean_blur: ["clean", "gaussian"]
+    blur_blur: ["gaussian", "gaussian"]
+    motion_clean: ["motion", "clean"]
+    clean_motion: ["clean", "motion"]
+  eval_conditions_smoke:
+    clean_clean: ["clean", "clean"]
+    clean_blur: ["clean", "gaussian"]
+  rq2_pairs:
+    - ["clean_clean", "clean_blur"]
+    - ["blur_clean", "blur_blur"]
+  rq1_shift_routers: ["confidence", "margin", "g0", "g1_roi"]
+  rq3_online_routers: ["confidence", "margin", "g0", "g1_roi"]
+  budget_hours: 10.0

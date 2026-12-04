@@ -46,11 +46,17 @@ report_reserve_hours: 1
 optional_throughput: true
 
 proposal:
+  repo_url: "https://github.com/ToanThinh1208/taimma-voi-defer"
   historical_commit_sha: "054b63227295ec4118e7765836a35896b1d74fea"
   baseline_git_sha: "e357f23906ac1623b1a6ab7634814ee2534a0747"
   outer_folds: 3
+  split_seed: 17
   primary_seed: 17
+  train_seeds: [17, 29, 42, 53, 71]
+  train_seeds_smoke: [17, 29]
   tie_break_seed: 202604
+  bootstrap_seed: 17
+  rq3_online_seeds: [17]
   inner_backbone_fraction: 0.70
   inner_dev_fit_fraction: 0.15
   inner_dev_cal_fraction: 0.15
@@ -59,11 +65,15 @@ proposal:
   primary_fusion: "mean"
   defer_budget: 0.10
   clean_sensitivity_budgets: [0.05, 0.10, 0.25]
+  early_exit_curve_budgets: [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.0]
   alpha_grid: [0.1, 1.0, 10.0, 100.0]
   alpha_tie_rule: "smallest_alpha"
   bootstrap_samples_full: 10000
   bootstrap_samples_smoke: 100
   practical_margin_pp: 1.0
+  power_target_pp: 1.0
+  power_sim_draws_full: 5000
+  power_sim_draws_smoke: 400
   dev_conditions:
     clean_clean: ["clean", "clean"]
   eval_conditions_full:

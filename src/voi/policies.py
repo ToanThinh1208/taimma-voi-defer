@@ -54,7 +54,8 @@ class Rule:
         if self.family in ("fixed", "defer1") or base in (
             "frame0", "frame15", "always_both", "confidence", "entropy",
             "margin", "max_logit_norm", "g0", "g1_roi", "ridge_roi_only",
-            "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h",
+            "ridge_crop", "g1_roi_interact", "ridge_crop_interact",
+            "ridge_no_p", "ridge_no_m", "ridge_no_h",
             "ridge_basic", "g0_roi", "mlp_u", "random_defer",
         ):
             return False
@@ -139,7 +140,11 @@ class Rule:
                 return False
             score = hash_score(self.seed, condition, track, self.tag)
             return bool(score > self.cutoff or (score == self.cutoff and key <= self.tie_id))
-        if base in ("g0", "g1_roi", "ridge_roi_only", "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h"):
+        if base in (
+            "g0", "g1_roi", "ridge_roi_only", "ridge_crop",
+            "g1_roi_interact", "ridge_crop_interact",
+            "ridge_no_p", "ridge_no_m", "ridge_no_h",
+        ):
             if hasattr(r_obj, "score_single"):
                 val = float(r_obj.score_single(
                     base, x, log_roi_area=log_roi_area, log_crop_area=log_crop_area, logits0=logits0
@@ -258,7 +263,11 @@ def offline_outcomes(rule, df, routers, seed=0):
     elif base == "max_logit_norm":
         s_col = "score_max_logit_norm" if "score_max_logit_norm" in df.columns else "max_logit_norm"
         defer = selected(rule, df[s_col].to_numpy(), ids)
-    elif base in ("g0", "g1_roi", "ridge_roi_only", "ridge_crop", "ridge_no_p", "ridge_no_m", "ridge_no_h"):
+    elif base in (
+        "g0", "g1_roi", "ridge_roi_only", "ridge_crop",
+        "g1_roi_interact", "ridge_crop_interact",
+        "ridge_no_p", "ridge_no_m", "ridge_no_h",
+    ):
         s_col = f"score_{base}"
         if s_col in df.columns:
             scores = df[s_col].to_numpy()

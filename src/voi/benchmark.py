@@ -6,7 +6,7 @@ import pandas as pd
 import torch
 
 from .backbone import sync, transform
-from .data import quality, read_image
+from .data import extract_row_bbox, quality, read_image
 from .fusion import fuse_logits_np
 from .policies import offline_outcomes
 from .routers import CHEAP, cheap, ridge, ridge_gate, ridge_interact
@@ -21,6 +21,16 @@ class TrackPaths:
     condition: str = ""
     tie_break_key: str = ""
     log_crop_area: float = 0.0
+    f0_bbox: tuple[float, float, float, float] | None = None
+    f15_bbox: tuple[float, float, float, float] | None = None
+
+
+def _row_bbox(row, frame: int):
+    attr = f"f{int(frame)}_bbox"
+    val = getattr(row, attr, None)
+    if val is not None:
+        return val
+    return extract_row_bbox(row, frame)
 
 
 class Online:
@@ -29,8 +39,8 @@ class Online:
         self.convert = transform(cfg)
         self.window = int(cfg.get("local_contrast_window", 7))
 
-    def read(self, name, mode):
-        return read_image(self.root / name, mode, self.cfg)
+    def read(self, name, mode, bbox=None):
+        return read_image(self.root / name, mode, self.cfg, bbox=bbox)
 
     def infer(self, images):
         x = torch.stack([self.convert(im) for im in images]).to(self.device)
@@ -41,7 +51,7 @@ class Online:
         sync(self.device)
         start = perf_counter_ns()
         if forced is None and rule is not None and rule.uses_frame15_only():
-            second = self.read(row.frame15, modes[1])
+            second = self.read(row.frame15, modes[1], bbox=_row_bbox(row, 15))
             logits = self.infer([second])[0]
             pred = int(logits.argmax())
             sync(self.device)
@@ -55,7 +65,7 @@ class Online:
                 "latency_ms": (perf_counter_ns() - start) / 1e6,
             }
 
-        img = self.read(row.frame0, modes[0])
+        img = self.read(row.frame0, modes[0], bbox=_row_bbox(row, 0))
         logits = self.infer([img])[0]
         x = cheap(logits)
         n_quality = n_read15 = 0
@@ -82,7 +92,7 @@ class Online:
                 feat = np.column_stack((x, q[None, :])) if buy else x
                 router_probe.predict(feat)
         if defer:
-            second = self.read(row.frame15, modes[1])
+            second = self.read(row.frame15, modes[1], bbox=_row_bbox(row, 15))
             n_read15 += 1
             logits15 = self.infer([second])[0]
             f_mode = rule.fusion_mode if rule is not None else "mean"
@@ -108,10 +118,10 @@ class Online:
         for k in range(0, len(rows), 32):
             chunk = rows[k:k + 32]
             if rule.uses_frame15_only():
-                images = [self.read(r.frame15, modes[1]) for r in chunk]
+                images = [self.read(r.frame15, modes[1], bbox=_row_bbox(r, 15)) for r in chunk]
                 self.infer(images).argmax(1)
                 continue
-            images = [self.read(r.frame0, modes[0]) for r in chunk]
+            images = [self.read(r.frame0, modes[0], bbox=_row_bbox(r, 0)) for r in chunk]
             logits = self.infer(images)
             take = []
             for i, (row, x) in enumerate(zip(chunk, cheap(logits))):
@@ -122,7 +132,7 @@ class Online:
                 if rule.defer(x, q, row.log_roi_area, row.track_id, routers, bought, cond):
                     take.append(i)
             if take:
-                logits15 = self.infer([self.read(chunk[i].frame15, modes[1]) for i in take])
+                logits15 = self.infer([self.read(chunk[i].frame15, modes[1], bbox=_row_bbox(chunk[i], 15)) for i in take])
                 logits[take] = fuse_logits_np(logits[take], logits15, mode=rule.fusion_mode, tau=rule.fusion_tau)
             logits.argmax(1)
         sync(self.device)
@@ -221,6 +231,8 @@ def evaluate(online, offline, modes, rules, routers, cfg, seed, check_time):
                 r.condition,
                 tie_break_key=str(getattr(r, "tie_break_key", "")),
                 log_crop_area=float(getattr(r, "log_crop_area", 0.0)),
+                f0_bbox=extract_row_bbox(r, 0),
+                f15_bbox=extract_row_bbox(r, 15),
             )
             result = online.track(paths, modes[r.condition], rule, routers)
             buy_arr, defer_arr, pred_arr = replay_cache[rule.name]
@@ -278,6 +290,8 @@ def evaluate(online, offline, modes, rules, routers, cfg, seed, check_time):
             )
             if hasattr(r, "fold"):
                 row_dict["fold"] = int(r.fold)
+            if hasattr(r, "lighting_condition"):
+                row_dict["lighting_condition"] = str(r.lighting_condition)
             logs.append(row_dict)
     peak_vram_mb = (
         float(torch.cuda.max_memory_allocated(online.device) / (1024 * 1024))

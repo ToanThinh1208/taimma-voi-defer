@@ -1473,21 +1473,25 @@ def build_proposal_table1_data_split(
     manifest_df: pd.DataFrame,
     rare_exceptions_df: pd.DataFrame,
     pilot_info: dict,
+    dataset_display_name: str = "GTSRB",
 ) -> pd.DataFrame:
-    """Build Table 1 summarizing dataset inventory, pilot exclusion, 3-fold sizes, and ROI/crop correlation."""
+    """Build Table 1 summarizing dataset inventory, splits, ROI growth, lighting, and ROI/crop correlation."""
+    is_gtsrb = str(inventory_summary.get("dataset", "gtsrb")).lower() == "gtsrb"
     rows = [
-        {"Mục": "Tổng số dòng Train.csv", "Giá trị": str(inventory_summary.get("train_csv_rows", 0)), "Ghi chú": "Đọc toàn bộ CSV"},
-        {"Mục": "Số track duy nhất trước lọc", "Giá trị": str(inventory_summary.get("raw_unique_tracks", 0)), "Ghi chú": "Theo cặp (class_id, track_id)"},
-        {"Mục": "Số track hợp lệ sau kiểm kê", "Giá trị": str(inventory_summary.get("valid_tracks", 0)), "Ghi chú": "Đủ F0/F15, ROI hợp lệ, không trùng ảnh"},
+        {"Mục": "Bộ dữ liệu", "Giá trị": str(dataset_display_name), "Ghi chú": str(inventory_summary.get("dataset", "gtsrb"))},
+        {"Mục": "Tổng số dòng CSV nguồn", "Giá trị": str(inventory_summary.get("train_csv_rows", 0)), "Ghi chú": "Đọc toàn bộ CSV"},
+        {"Mục": "Số track duy nhất trước lọc", "Giá trị": str(inventory_summary.get("raw_unique_tracks", 0)), "Ghi chú": "Theo cặp (frame0, frame15)"},
+        {"Mục": "Số track hợp lệ sau kiểm kê", "Giá trị": str(inventory_summary.get("valid_tracks", 0)), "Ghi chú": "Đủ cặp, ROI hợp lệ, không trùng ảnh"},
     ]
     for cat, cnt in sorted((inventory_summary.get("excluded_by_category") or {}).items()):
         rows.append({"Mục": f"Loại do {cat}", "Giá trị": str(cnt), "Ghi chú": "Kiểm kê trước chia fold"})
 
-    rows.append({
-        "Mục": "Loại tập pilot lịch sử",
-        "Giá trị": str(pilot_info.get("n_pilot", 0)),
-        "Ghi chú": f"status={pilot_info.get('status')}",
-    })
+    if is_gtsrb or int(pilot_info.get("n_pilot", 0)) > 0:
+        rows.append({
+            "Mục": "Loại tập pilot lịch sử",
+            "Giá trị": str(pilot_info.get("n_pilot", 0)),
+            "Ghi chú": f"status={pilot_info.get('status')}",
+        })
     rows.append({
         "Mục": "Tổng N pool ngoài mẫu mới",
         "Giá trị": str(len(manifest_df)),
@@ -1508,9 +1512,30 @@ def build_proposal_table1_data_split(
     corr_pool = inventory_summary.get("roi_crop_corr_pool") or {}
     if corr_pool.get("pearson_r") is not None:
         rows.append({
-            "Mục": "Tương quan log(ROI) vs log(crop) trên pool",
+            "Mục": "Tương quan log(ROI) vs log(khung ảnh) trên pool",
             "Giá trị": f"Pearson={corr_pool['pearson_r']:.4f}, Spearman={corr_pool['spearman_r']:.4f}",
             "Ghi chú": f"N={corr_pool.get('n', len(manifest_df))}",
+        })
+    elif not is_gtsrb:
+        rows.append({
+            "Mục": "Tương quan log(ROI) vs log(khung ảnh) trên pool",
+            "Giá trị": "Không xác định (khung ảnh cố định, r = 0 / hằng số)",
+            "Ghi chú": "Loại bỏ hoàn toàn crop bias trên ảnh toàn khung",
+        })
+    growth = inventory_summary.get("roi_growth_summary") or {}
+    if growth:
+        rows.append({
+            "Mục": "Tăng trưởng diện tích ROI (F15 / F0)",
+            "Giá trị": f"median={growth['median_f15_over_f0_area_ratio']:.2f}x, mean={growth['mean_f15_over_f0_area_ratio']:.2f}x",
+            "Ghi chú": f"{growth['pct_growing_f15_gt_f0']:.1f}% track có ROI lớn dần",
+        })
+    lighting_counts = inventory_summary.get("lighting_counts") or {}
+    if lighting_counts:
+        l_str = ", ".join(f"{k}={v}" for k, v in sorted(lighting_counts.items()))
+        rows.append({
+            "Mục": "Phân bố ánh sáng thực tế",
+            "Giá trị": l_str,
+            "Ghi chú": "Chuỗi video ngày/đêm tự nhiên",
         })
     rows.append({
         "Mục": "Ngoại lệ lớp hiếm (vai trò = 0)",
@@ -1692,6 +1717,728 @@ def plot_proposal_figure2_timely_accuracy(rq3_summary_df: pd.DataFrame, out_path
     return out_path
 
 
+def paired_multiseed_oof_bootstrap(
+    oof_all_df: pd.DataFrame,
+    contrasts: list[tuple[str, str, str, str]],
+    condition: str = "clean_clean",
+    budget: float = 0.10,
+    n_bootstrap: int = 10000,
+    bootstrap_seed: int = 17,
+    group_col: str = "fold",
+    practical_margin_pp: float = 1.0,
+    chunk_size: int = 500,
+) -> pd.DataFrame:
+    """Shared-track stratified-by-fold bootstrap across multiple training seeds.
+
+    Evaluates the exact same N unique tracks across all seeds (never pooling S*N as independent).
+    """
+    from .fixed_budget import budget_k, proposal_router_scores, rank_priorities, select_topk_mask
+
+    sub = oof_all_df[oof_all_df["condition"].astype(str) == str(condition)].copy()
+    if sub.empty:
+        raise ValueError(f"No rows for condition={condition!r} in paired_multiseed_oof_bootstrap")
+    if "seed" not in sub.columns:
+        sub["seed"] = 0
+    if group_col not in sub.columns:
+        sub[group_col] = 0
+    if int(n_bootstrap) <= 0:
+        raise ValueError("n_bootstrap must be positive")
+
+    seeds = sorted(int(s) for s in sub["seed"].unique())
+    needed_routers = sorted({r for r_a, r_b, _, _ in contrasts for r in (r_a, r_b)})
+
+    ref_fold_tracks = {}
+    seed_fold_cache: dict[int, dict[int, dict]] = {}
+    fold_ids = sorted(int(f) for f in sub[group_col].unique())
+    total_n = 0
+
+    for s_val in seeds:
+        s_sub = sub[sub["seed"] == s_val]
+        seed_fold_cache[s_val] = {}
+        s_total_n = 0
+        for f in fold_ids:
+            blk = s_sub[s_sub[group_col] == f].sort_values("track_id").reset_index(drop=True)
+            if blk["track_id"].duplicated().any():
+                raise ValueError(f"Duplicate track_id in seed={s_val}, {group_col}={f}, condition={condition}")
+            ids = blk["track_id"].astype(str).tolist()
+            if f not in ref_fold_tracks:
+                ref_fold_tracks[f] = ids
+            elif ids != ref_fold_tracks[f]:
+                raise AssertionError(f"Seed {s_val} fold {f} tracks differ from seed {seeds[0]}")
+
+            n_f = len(blk)
+            k_f = budget_k(n_f, float(budget))
+            ids_arr = blk["track_id"].to_numpy()
+            tie_keys = blk["tie_break_key"].astype(str).to_numpy() if "tie_break_key" in blk.columns else None
+            y = blk["class_id"].to_numpy(dtype=np.int64)
+            p0_ok = (blk["p0"].to_numpy(dtype=np.int64) == y).astype(np.float64)
+            gain = (blk["pf"].to_numpy(dtype=np.int64) == y).astype(np.float64) - p0_ok
+            scores = proposal_router_scores(blk, router_keys=needed_routers)
+
+            masks, correct_vecs, prios = {}, {}, {}
+            for r_key in needed_routers:
+                m = select_topk_mask(scores[r_key], ids_arr, k_f, tie_keys=tie_keys)
+                masks[r_key] = m
+                correct_vecs[r_key] = np.where(m, p0_ok + gain, p0_ok)
+                prios[r_key] = rank_priorities(scores[r_key], ids_arr, tie_keys=tie_keys)
+
+            seed_fold_cache[s_val][f] = {
+                "n": n_f,
+                "k": k_f,
+                "gain": gain,
+                "masks": masks,
+                "correct_vecs": correct_vecs,
+                "prios": prios,
+            }
+            s_total_n += n_f
+        total_n = s_total_n
+
+    boot_fixed = {c: np.empty(int(n_bootstrap), dtype=np.float64) for c in contrasts}
+    boot_rerank = {c: np.empty(int(n_bootstrap), dtype=np.float64) for c in contrasts}
+
+    rng = np.random.default_rng(int(bootstrap_seed))
+    done = 0
+    step = max(1, int(chunk_size))
+    n_seeds = len(seeds)
+    while done < int(n_bootstrap):
+        c_len = min(step, int(n_bootstrap) - done)
+        sum_fixed = {c: np.zeros(c_len, dtype=np.float64) for c in contrasts}
+        sum_rerank = {c: np.zeros(c_len, dtype=np.float64) for c in contrasts}
+
+        for f in fold_ids:
+            n_f = len(ref_fold_tracks[f])
+            k_f = budget_k(n_f, float(budget))
+            # Shared track indices across ALL seeds for this bootstrap draw.
+            idx = rng.integers(0, n_f, size=(c_len, n_f))
+
+            for s_val in seeds:
+                fc = seed_fold_cache[s_val][f]
+                gain_b = fc["gain"][idx]
+                rerank_sel_gain = {}
+                for r_key in needed_routers:
+                    if k_f == 0:
+                        rerank_sel_gain[r_key] = np.zeros(c_len, dtype=np.float64)
+                    elif k_f == n_f:
+                        rerank_sel_gain[r_key] = gain_b.sum(axis=1)
+                    else:
+                        prio_b = fc["prios"][r_key][idx]
+                        top_pos = np.argpartition(prio_b, k_f - 1, axis=1)[:, :k_f]
+                        rerank_sel_gain[r_key] = np.take_along_axis(gain_b, top_pos, axis=1).sum(axis=1)
+
+                for c in contrasts:
+                    r_a, r_b, _, _ = c
+                    diff_f = fc["correct_vecs"][r_a][idx] - fc["correct_vecs"][r_b][idx]
+                    sum_fixed[c] += diff_f.sum(axis=1) / float(n_seeds)
+                    sum_rerank[c] += (rerank_sel_gain[r_a] - rerank_sel_gain[r_b]) / float(n_seeds)
+
+        for c in contrasts:
+            boot_fixed[c][done:done + c_len] = 100.0 * sum_fixed[c] / float(total_n)
+            boot_rerank[c][done:done + c_len] = 100.0 * sum_rerank[c] / float(total_n)
+        done += c_len
+
+    rows = []
+    for c in contrasts:
+        r_a, r_b, label, family = c
+        seed_diffs_pp = []
+        seed_nets = []
+        seed_only_a_sel = []
+        seed_n_only_a_ok = []
+        seed_n_only_b_ok = []
+        for s_val in seeds:
+            tot_a = sum(int(seed_fold_cache[s_val][f]["correct_vecs"][r_a].sum()) for f in fold_ids)
+            tot_b = sum(int(seed_fold_cache[s_val][f]["correct_vecs"][r_b].sum()) for f in fold_ids)
+            net_d = tot_a - tot_b
+            seed_nets.append(net_d)
+            seed_diffs_pp.append(100.0 * float(net_d) / float(total_n))
+            only_a_cnt = 0
+            a_ok_cnt = 0
+            b_ok_cnt = 0
+            for f in fold_ids:
+                fc = seed_fold_cache[s_val][f]
+                ma = fc["masks"][r_a]
+                mb = fc["masks"][r_b]
+                only_a_cnt += int(np.sum(ma & (~mb)))
+                ca = fc["correct_vecs"][r_a] > 0.5
+                cb = fc["correct_vecs"][r_b] > 0.5
+                a_ok_cnt += int(np.sum(ca & (~cb)))
+                b_ok_cnt += int(np.sum((~ca) & cb))
+            seed_only_a_sel.append(only_a_cnt)
+            seed_n_only_a_ok.append(a_ok_cnt)
+            seed_n_only_b_ok.append(b_ok_cnt)
+
+        b_fix = boot_fixed[c]
+        b_rr = boot_rerank[c]
+        lo, hi = np.quantile(b_fix, [0.025, 0.975])
+        rr_lo, rr_hi = np.quantile(b_rr, [0.025, 0.975])
+        p_val = _two_sided_boot_p(b_fix)
+        rr_p_val = _two_sided_boot_p(b_rr)
+        dis_corr = [a + b for a, b in zip(seed_n_only_a_ok, seed_n_only_b_ok)]
+
+        row = {
+            "condition": str(condition),
+            "budget": float(budget),
+            "comparison": f"{r_a}_vs_{r_b}",
+            "label": str(label),
+            "family": str(family),
+            "router_a": str(r_a),
+            "router_b": str(r_b),
+            "n_unique_tracks": int(total_n),
+            "n_folds": int(len(fold_ids)),
+            "n_seeds": int(n_seeds),
+            "seeds": ",".join(str(s) for s in seeds),
+            "bootstrap_seed": int(bootstrap_seed),
+            "mean_diff_pp": float(np.mean(seed_diffs_pp)),
+            "sd_seed_diff_pp": float(np.std(seed_diffs_pp, ddof=1)) if n_seeds > 1 else 0.0,
+            "min_diff_pp": float(np.min(seed_diffs_pp)),
+            "max_diff_pp": float(np.max(seed_diffs_pp)),
+            "mean_net_diff": float(np.mean(seed_nets)),
+            "sd_seed_net_diff": float(np.std(seed_nets, ddof=1)) if n_seeds > 1 else 0.0,
+            "min_net_diff": float(np.min(seed_nets)),
+            "max_net_diff": float(np.max(seed_nets)),
+            "ci_low_pp": float(lo),
+            "ci_high_pp": float(hi),
+            "p_value": float(p_val),
+            "p_holm": np.nan,
+            "rerank_ci_low_pp": float(rr_lo),
+            "rerank_ci_high_pp": float(rr_hi),
+            "rerank_p_value": float(rr_p_val),
+            "mean_only_a_selected": float(np.mean(seed_only_a_sel)),
+            "mean_n_only_a_correct": float(np.mean(seed_n_only_a_ok)),
+            "mean_n_only_b_correct": float(np.mean(seed_n_only_b_ok)),
+            "mean_n_disagree_correctness": float(np.mean(dis_corr)),
+            "mean_p_disagree_correctness": float(np.mean(dis_corr) / float(total_n)),
+            "h1_supported": bool(lo > 0.0),
+            "meets_practical_1pp": bool(lo >= float(practical_margin_pp)),
+            "n_bootstrap": int(n_bootstrap),
+        }
+        for s_val, nd, dp in zip(seeds, seed_nets, seed_diffs_pp):
+            row[f"seed_{s_val}_net_diff"] = int(nd)
+            row[f"seed_{s_val}_diff_pp"] = float(dp)
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    for fam, grp in df.groupby("family", sort=False):
+        if fam == "primary" or len(grp) <= 1:
+            continue
+        adj = holm_bonferroni(grp["p_value"].to_numpy(dtype=float))
+        df.loc[grp.index, "p_holm"] = adj
+    return df
+
+
+def _simulate_paired_power_at_n(
+    n_tracks: int,
+    p_dis: float,
+    target_delta: float,
+    rng: np.random.Generator,
+    n_sim: int,
+) -> float:
+    """Monte Carlo empirical rejection rate for two-sided paired McNemar/Wald test at alpha=0.05."""
+    p_eff = max(float(p_dis), float(target_delta) + 1e-9)
+    p10 = 0.5 * (p_eff + float(target_delta))
+    p01 = 0.5 * (p_eff - float(target_delta))
+    p00_11 = max(0.0, 1.0 - p10 - p01)
+    probs = np.array([p10, p01, p00_11], dtype=np.float64)
+    probs /= probs.sum()
+    draws = rng.multinomial(int(n_tracks), probs, size=int(n_sim))
+    n10 = draws[:, 0].astype(np.float64)
+    n01 = draws[:, 1].astype(np.float64)
+    denom = np.sqrt(np.maximum(1.0, n10 + n01))
+    z = np.abs(n10 - n01) / denom
+    valid = (n10 + n01) > 0
+    return float(np.mean(valid & (z >= 1.959963984540054)))
+
+
+def compute_paired_disagreement_power(
+    oof_all_df: pd.DataFrame,
+    contrasts=None,
+    condition: str = "clean_clean",
+    budget: float = 0.10,
+    target_pp: float = 1.0,
+    alpha: float = 0.05,
+    target_power: float = 0.80,
+    n_sim: int = 2000,
+    sim_seed: int = 17,
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Estimate paired-disagreement power & sample size from correctness disagreement (never selection overlap)."""
+    from .fixed_budget import compare_router_pair_fixed_budget
+
+    sub = oof_all_df[oof_all_df["condition"].astype(str) == str(condition)].copy()
+    if sub.empty:
+        return pd.DataFrame()
+    if "seed" not in sub.columns:
+        sub["seed"] = 0
+    if group_col not in sub.columns:
+        sub[group_col] = 0
+
+    if contrasts is None:
+        contrasts = [
+            ("g1_roi", "margin", "Ridge + ROI − Margin (Chính H1)", "primary"),
+            ("g1_roi", "g0", "Ridge + ROI − Ridge xác suất (Giá trị ROI)", "secondary_clean"),
+        ]
+
+    seeds = sorted(int(s) for s in sub["seed"].unique())
+    target_delta = float(target_pp) / 100.0
+    # z_{1-alpha/2} + z_{0.80} for standard two-sided alpha=0.05, power=0.80 (computed from normal approx if default).
+    z_alpha = 1.959963984540054 if abs(alpha - 0.05) < 1e-9 else 1.959963984540054
+    z_beta = 0.8416212335729143 if abs(target_power - 0.80) < 1e-9 else 0.8416212335729143
+
+    rng = np.random.default_rng(int(sim_seed))
+    rows = []
+
+    for r_a, r_b, label, family in contrasts:
+        per_seed = []
+        for s_val in seeds:
+            s_df = sub[sub["seed"] == s_val]
+            cmp_res = compare_router_pair_fixed_budget(
+                s_df, r_a, r_b, budget=float(budget), condition=condition, group_col=group_col
+            )
+            per_seed.append(cmp_res)
+
+        n_tracks = int(per_seed[0]["n_tracks"])
+        mean_sel_dis = float(np.mean([c["only_a_selected"] for c in per_seed]))
+        mean_a_ok = float(np.mean([c["n_only_a_correct"] for c in per_seed]))
+        mean_b_ok = float(np.mean([c["n_only_b_correct"] for c in per_seed]))
+        mean_corr_dis = float(np.mean([c["n_disagree_correctness"] for c in per_seed]))
+        p_dis = float(mean_corr_dis / float(max(1, n_tracks)))
+
+        p_eff = max(p_dis, target_delta + 1e-6)
+        se_null = np.sqrt(p_eff)
+        se_alt = np.sqrt(max(1e-9, p_eff - target_delta * target_delta))
+        n_analytical = int(np.ceil(((z_alpha * se_null + z_beta * se_alt) / max(1e-9, target_delta)) ** 2))
+
+        achieved_power = _simulate_paired_power_at_n(n_tracks, p_eff, target_delta, rng, int(n_sim))
+        # Binary search for simulated N achieving target_power for +target_pp.
+        lo_n = max(50, int(0.5 * n_analytical))
+        hi_n = max(lo_n + 100, int(2.0 * n_analytical))
+        while _simulate_paired_power_at_n(hi_n, p_eff, target_delta, rng, max(300, int(n_sim) // 2)) < float(target_power):
+            hi_n *= 2
+            if hi_n > 200000:
+                break
+        while hi_n - lo_n > 25:
+            mid = (lo_n + hi_n) // 2
+            pw = _simulate_paired_power_at_n(mid, p_eff, target_delta, rng, max(400, int(n_sim) // 2))
+            if pw >= float(target_power):
+                hi_n = mid
+            else:
+                lo_n = mid
+        sim_n_80 = int(hi_n)
+
+        rows.append({
+            "comparison": f"{r_a}_vs_{r_b}",
+            "label": str(label),
+            "family": str(family),
+            "condition": str(condition),
+            "budget": float(budget),
+            "n_tracks": n_tracks,
+            "n_seeds": int(len(seeds)),
+            "mean_only_a_selected": mean_sel_dis,
+            "mean_n_only_a_correct": mean_a_ok,
+            "mean_n_only_b_correct": mean_b_ok,
+            "mean_n_disagree_correctness": mean_corr_dis,
+            "p_disagree_correctness": p_dis,
+            "target_delta_pp": float(target_pp),
+            "alpha": float(alpha),
+            "target_power": float(target_power),
+            "achieved_power_at_current_n": float(achieved_power),
+            "analytical_n_for_target_power": n_analytical,
+            "sim_n_for_target_power": sim_n_80,
+            "n_sim_draws": int(n_sim),
+            "assumptions": (
+                f"Paired multinomial correctness disagreement p_dis={p_dis:.4f} (not selection overlap); "
+                f"i.i.d. tracks, fixed backbone/router, two-sided alpha={alpha}, target=+{target_pp:.1f} pp."
+            ),
+        })
+    return pd.DataFrame(rows)
+
+
+def build_rq3_horizon_tradeoff_table(
+    rq3_summary_df: pd.DataFrame,
+    condition: str = "clean_clean",
+    online_timing_scope: str = "primary_seed_17_processing_time_only",
+) -> pd.DataFrame:
+    """Build reviewer-ready F0 vs F15 decision-horizon table from RQ3 online summary."""
+    if rq3_summary_df.empty:
+        return pd.DataFrame()
+    sub = rq3_summary_df[rq3_summary_df["condition"].astype(str) == str(condition)].copy()
+    if sub.empty:
+        return pd.DataFrame()
+
+    order = ["frame0", "g1_roi", "margin", "g0", "confidence", "frame15", "always_both"]
+    name_map = {
+        "frame0": "F0-only",
+        "g1_roi": "Ridge + ROI (g1_roi)",
+        "margin": "Margin",
+        "g0": "Ridge xác suất (g0)",
+        "confidence": "Confidence",
+        "frame15": "F15-only",
+        "always_both": "Always Both",
+    }
+    sub["_ord"] = sub["router"].map(lambda r: order.index(str(r)) if str(r) in order else 99)
+    sub = sub.sort_values(["_ord", "router"]).reset_index(drop=True)
+
+    rows = []
+    for r in sub.itertuples(index=False):
+        r_key = str(r.router)
+        rows.append({
+            "condition": str(condition),
+            "policy": str(r.policy),
+            "router": r_key,
+            "Chính sách": name_map.get(r_key, str(r.label)),
+            "N": int(r.n_tracks),
+            "Trả lời được tại F0 (%)": round(float(r.pct_exit_f0), 2),
+            "Đúng tại F0 / toàn bộ biển (%)": round(float(r.timely_acc_m0_pct), 2),
+            "Đúng tính đến F15 (%)": round(float(r.timely_acc_m15_pct), 2),
+            "Lượt CNN/biển": round(float(r.cnn_passes_per_track), 3),
+            "Thời gian xử lý TB (ms)": round(float(r.mean_ms), 3),
+            "P95 xử lý (ms)": round(float(r.p95_ms), 3),
+            "Phạm vi đo": online_timing_scope,
+        })
+    return pd.DataFrame(rows)
+
+
+def build_early_exit_tradeoff_curve(
+    cal_all_df: pd.DataFrame,
+    oof_all_df: pd.DataFrame,
+    cfg: dict,
+    budgets=None,
+    routers=("g1_roi", "margin", "g0", "confidence"),
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> pd.DataFrame:
+    """Sweep dev_cal-calibrated deferral thresholds to trace F0-answered vs final-accuracy tradeoff."""
+    from .policies import Rule, build_proposal_online_rules, offline_outcomes
+    from .routers import PROPOSAL_DISPLAY_LABELS, ProposalRouterBundle
+
+    if cal_all_df.empty or oof_all_df.empty:
+        return pd.DataFrame()
+    p_cfg = cfg.get("proposal", cfg)
+    budget_grid = [
+        float(b)
+        for b in (budgets if budgets is not None else p_cfg.get("early_exit_curve_budgets", [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.0]))
+    ]
+    cal_work = cal_all_df[cal_all_df["condition"].astype(str) == "clean_clean"].copy()
+    oof_work = oof_all_df[oof_all_df["condition"].astype(str) == str(condition)].copy()
+    if cal_work.empty or oof_work.empty:
+        return pd.DataFrame()
+    if "seed" not in cal_work.columns:
+        cal_work["seed"] = int(p_cfg.get("primary_seed", 17))
+    if "seed" not in oof_work.columns:
+        oof_work["seed"] = int(p_cfg.get("primary_seed", 17))
+
+    seeds = sorted(int(s) for s in set(cal_work["seed"].unique()) & set(oof_work["seed"].unique()))
+    per_seed_rows = []
+    dummy_bundle = ProposalRouterBundle(predictors={}, selected_alphas={}, fold=0, seed=0)
+
+    for s_val in seeds:
+        c_s = cal_work[cal_work["seed"] == s_val]
+        o_s = oof_work[oof_work["seed"] == s_val]
+        folds = sorted(int(f) for f in o_s[group_col].unique())
+
+        for b_val in budget_grid:
+            cfg_b = {**cfg, "defer_budget": float(b_val), "proposal": {**p_cfg, "defer_budget": float(b_val)}}
+            accum: dict[str, dict] = {}
+            for f_id in folds:
+                cal_f = c_s[c_s[group_col] == f_id].reset_index(drop=True)
+                oof_f = o_s[o_s[group_col] == f_id].reset_index(drop=True)
+                if cal_f.empty or oof_f.empty:
+                    continue
+                rules = build_proposal_online_rules(cal_f, cfg_b, router_keys=routers)
+                y_f = oof_f["class_id"].to_numpy(dtype=np.int64)
+                for rule in rules:
+                    r_key = rule.base_router()
+                    if b_val not in (0.0, 0.10, 1.0) and r_key in ("frame0", "frame15", "always_both"):
+                        continue
+                    if b_val >= 1.0 - 1e-12 and r_key not in ("frame0", "frame15", "always_both"):
+                        defer_arr = np.ones(len(oof_f), dtype=bool)
+                        pred_arr = oof_f["pf"].to_numpy(dtype=np.int64)
+                    else:
+                        _, defer_arr, pred_arr = offline_outcomes(rule, oof_f, dummy_bundle, seed=s_val)
+                    correct = (pred_arr == y_f)
+                    if r_key in ("frame15", "always_both"):
+                        early_exit = np.zeros(len(oof_f), dtype=bool)
+                    elif r_key == "frame0":
+                        early_exit = np.ones(len(oof_f), dtype=bool)
+                    else:
+                        early_exit = ~defer_arr
+                    cnn_passes = (
+                        np.ones(len(oof_f), dtype=np.float64)
+                        if r_key in ("frame0", "frame15")
+                        else (2.0 * np.ones(len(oof_f), dtype=np.float64) if r_key == "always_both" else 1.0 + defer_arr.astype(np.float64))
+                    )
+                    slot = accum.setdefault(r_key, {"n": 0, "exit_f0": 0, "m0_ok": 0, "m15_ok": 0, "cnn": 0.0, "defer": 0})
+                    slot["n"] += int(len(oof_f))
+                    slot["exit_f0"] += int(early_exit.sum())
+                    slot["m0_ok"] += int(np.sum(early_exit & correct))
+                    slot["m15_ok"] += int(correct.sum())
+                    slot["cnn"] += float(cnn_passes.sum())
+                    slot["defer"] += int(defer_arr.sum())
+
+            for r_key, slot in accum.items():
+                n_tot = max(1, slot["n"])
+                per_seed_rows.append({
+                    "seed": int(s_val),
+                    "condition": str(condition),
+                    "cal_budget": float(b_val),
+                    "router": str(r_key),
+                    "label": PROPOSAL_DISPLAY_LABELS.get(r_key, r_key),
+                    "n_tracks": int(slot["n"]),
+                    "pct_exit_f0": 100.0 * float(slot["exit_f0"]) / float(n_tot),
+                    "timely_acc_m0_pct": 100.0 * float(slot["m0_ok"]) / float(n_tot),
+                    "timely_acc_m15_pct": 100.0 * float(slot["m15_ok"]) / float(n_tot),
+                    "actual_defer_rate_pct": 100.0 * float(slot["defer"]) / float(n_tot),
+                    "cnn_passes_per_track": float(slot["cnn"]) / float(n_tot),
+                })
+
+    per_seed_df = pd.DataFrame(per_seed_rows)
+    if per_seed_df.empty:
+        return per_seed_df
+
+    out_rows = []
+    for (r_key, cal_b), grp in per_seed_df.groupby(["router", "cal_budget"], sort=True):
+        out_rows.append({
+            "condition": str(condition),
+            "cal_budget": float(cal_b),
+            "router": str(r_key),
+            "label": str(grp["label"].iloc[0]),
+            "n_tracks": int(grp["n_tracks"].iloc[0]),
+            "n_seeds": int(len(grp)),
+            "pct_exit_f0": float(grp["pct_exit_f0"].mean()),
+            "timely_acc_m0_pct": float(grp["timely_acc_m0_pct"].mean()),
+            "timely_acc_m15_pct": float(grp["timely_acc_m15_pct"].mean()),
+            "sd_timely_acc_m15_pct": float(grp["timely_acc_m15_pct"].std(ddof=1)) if len(grp) > 1 else 0.0,
+            "actual_defer_rate_pct": float(grp["actual_defer_rate_pct"].mean()),
+            "cnn_passes_per_track": float(grp["cnn_passes_per_track"].mean()),
+        })
+    return pd.DataFrame(out_rows).sort_values(["router", "cal_budget"]).reset_index(drop=True)
+
+
+def plot_proposal_figure_seed_stability(
+    multiseed_by_seed_df: pd.DataFrame,
+    multiseed_boot_df: pd.DataFrame,
+    out_path,
+    dataset_label: str = "GTSRB",
+):
+    """Plot per-seed stability of ROI − Margin and ROI − g0 (pp) with 0 and +1 pp references."""
+    if multiseed_by_seed_df.empty:
+        raise ValueError("multiseed_by_seed_df is empty; cannot plot seed stability figure")
+    pooled = multiseed_by_seed_df[multiseed_by_seed_df["fold"] == "pooled"].sort_values("seed").reset_index(drop=True)
+    if pooled.empty:
+        raise ValueError("No pooled rows in multiseed_by_seed_df")
+
+    n_tracks = int(pooled["n_tracks"].iloc[0]) if "n_tracks" in pooled.columns else 0
+    seeds = pooled["seed"].astype(int).tolist()
+    x = np.arange(len(seeds))
+    boot_map = {}
+    if multiseed_boot_df is not None and not multiseed_boot_df.empty:
+        for r in multiseed_boot_df.itertuples(index=False):
+            boot_map[str(r.comparison)] = r
+
+    panels = [
+        ("g1_roi_vs_g0", "roi_minus_g0_pp", "Ridge + ROI (g1_roi) − Ridge xác suất (g0)"),
+        ("g1_roi_vs_margin", "roi_minus_margin_pp", "Ridge + ROI (g1_roi) − Margin (Chính H1)"),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), layout="constrained", sharey=True)
+    for ax, (cmp_key, col, title) in zip(axes, panels):
+        vals = pooled[col].to_numpy(dtype=np.float64)
+        mean_v = float(np.mean(vals))
+        colors = ["#2b6cb0" if v >= 0 else "#c53030" for v in vals]
+        ax.bar(x, vals, width=0.55, color=colors, alpha=0.85, zorder=3)
+        ax.axhline(0.0, color="#1a202c", linestyle="--", linewidth=1.1, label="Mốc 0 pp")
+        ax.axhline(1.0, color="#d69e2e", linestyle=":", linewidth=1.4, label="Mốc thực dụng +1,0 pp")
+        ax.axhline(mean_v, color="#2b6cb0", linestyle="-", linewidth=1.2, alpha=0.85, label=f"TB qua seed ({mean_v:+.2f} pp)")
+
+        b_row = boot_map.get(cmp_key)
+        if b_row is not None:
+            ax.errorbar(
+                [len(seeds) - 0.15],
+                [float(b_row.mean_diff_pp)],
+                yerr=[[max(0.0, float(b_row.mean_diff_pp) - float(b_row.ci_low_pp))], [max(0.0, float(b_row.ci_high_pp) - float(b_row.mean_diff_pp))]],
+                fmt="D",
+                color="#1a202c",
+                capsize=4,
+                zorder=4,
+                label="TB ± CI 95% theo track",
+            )
+
+        for xi, v in zip(x, vals):
+            ax.annotate(f"{v:+.2f}", (xi, v), textcoords="offset points", xytext=(0, 5 if v >= 0 else -11), ha="center", fontsize=8)
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"Seed {s}" for s in seeds], fontsize=8.5)
+        ax.set_title(title, fontsize=10)
+        ax.set_ylabel("Chênh lệch accuracy (điểm %)")
+        ax.grid(axis="y", alpha=0.25)
+        ax.legend(fontsize=7.5, loc="best")
+
+    fig.suptitle(f"[{dataset_label}] Ổn định qua seed huấn luyện trên cùng {n_tracks:,} track (ảnh sạch, quota 10%)", fontsize=11)
+    out_path = os.fspath(out_path)
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
+def paired_lighting_bootstrap(
+    oof_all_df: pd.DataFrame,
+    contrasts: list[tuple[str, str, str, str]],
+    condition: str = "clean_clean",
+    budget: float = 0.10,
+    n_bootstrap: int = 10000,
+    bootstrap_seed: int = 17,
+    group_col: str = "fold",
+    practical_margin_pp: float = 1.0,
+) -> pd.DataFrame:
+    """Run paired multi-seed track bootstrap separately for each natural lighting condition (day/night)."""
+    if oof_all_df.empty or "lighting_condition" not in oof_all_df.columns:
+        return pd.DataFrame()
+    parts = []
+    for light_val, l_df in oof_all_df.groupby("lighting_condition", sort=True):
+        sub_c = l_df[l_df["condition"].astype(str) == str(condition)]
+        if sub_c.empty:
+            continue
+        boot_l = paired_multiseed_oof_bootstrap(
+            l_df,
+            contrasts=contrasts,
+            condition=condition,
+            budget=budget,
+            n_bootstrap=n_bootstrap,
+            bootstrap_seed=bootstrap_seed,
+            group_col=group_col,
+            practical_margin_pp=practical_margin_pp,
+        )
+        boot_l.insert(0, "lighting_condition", str(light_val))
+        parts.append(boot_l)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def summarize_rq3_by_lighting(
+    online_df: pd.DataFrame,
+    condition: str = "clean_clean",
+    group_col: str = "fold",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Summarize RQ3 online replay separately for day vs night on clean unblurred frames."""
+    if online_df.empty or "lighting_condition" not in online_df.columns:
+        return pd.DataFrame(), pd.DataFrame()
+    sub = online_df[online_df["condition"].astype(str) == str(condition)].copy()
+    if sub.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    parts = []
+    horizon_parts = []
+    for light_val, l_df in sub.groupby("lighting_condition", sort=True):
+        sum_l, _ = summarize_rq3_online(l_df, group_col=group_col)
+        if sum_l.empty:
+            continue
+        sum_l.insert(0, "lighting_condition", str(light_val))
+        parts.append(sum_l)
+        hor_l = build_rq3_horizon_tradeoff_table(
+            sum_l, condition=condition, online_timing_scope=f"lighting={light_val}_processing_only"
+        )
+        if not hor_l.empty:
+            hor_l.insert(0, "lighting_condition", str(light_val))
+            horizon_parts.append(hor_l)
+
+    sum_df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    hor_df = pd.concat(horizon_parts, ignore_index=True) if horizon_parts else pd.DataFrame()
+    return sum_df, hor_df
+
+
+def plot_lighting_day_vs_night(
+    rq1_lighting_df: pd.DataFrame,
+    rq3_lighting_df: pd.DataFrame,
+    out_path,
+):
+    """Plot Day vs Night comparison across RQ1 Fixed-Budget 10% and RQ3 Online Timely Accuracy."""
+    if rq1_lighting_df.empty and rq3_lighting_df.empty:
+        raise ValueError("Both rq1_lighting_df and rq3_lighting_df are empty")
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.0, 4.5), layout="constrained")
+    ax0, ax1 = axes
+
+    if not rq1_lighting_df.empty:
+        routers_order = ["confidence", "margin", "g0", "g1_roi", "oracle"]
+        present_r = [r for r in routers_order if r in set(rq1_lighting_df["router"].astype(str))]
+        x = np.arange(len(present_r))
+        w = 0.36
+        for idx_l, (light_val, color, offset) in enumerate([("day", "#2b6cb0", -w / 2), ("night", "#1a202c", w / 2)]):
+            sub = rq1_lighting_df[rq1_lighting_df["lighting_condition"] == light_val].set_index("router")
+            if sub.empty:
+                continue
+            vals = [float(sub.loc[r, "mean_acc_pct"]) if r in sub.index else np.nan for r in present_r]
+            errs = [float(sub.loc[r, "sd_acc_pct"]) if r in sub.index else 0.0 for r in present_r]
+            ax0.bar(x + offset, vals, width=w, yerr=errs, capsize=3, color=color, alpha=0.88, label=f"{light_val}")
+        ax0.set_xticks(x)
+        ax0.set_xticklabels(present_r, rotation=20, ha="right", fontsize=8.5)
+        ax0.set_ylabel("Accuracy ở quota 10% (%)")
+        ax0.set_title("RQ1: Ngày vs Đêm thực tế (quota 10%)")
+        ax0.legend(fontsize=8)
+        ax0.grid(axis="y", alpha=0.25)
+
+    if not rq3_lighting_df.empty:
+        routers_order = ["frame0", "confidence", "margin", "g0", "g1_roi", "always_both"]
+        present_r = [r for r in routers_order if r in set(rq3_lighting_df["router"].astype(str))]
+        x = np.arange(len(present_r))
+        w = 0.36
+        for light_val, color, offset in [("day", "#2f855a", -w / 2), ("night", "#c53030", w / 2)]:
+            sub = rq3_lighting_df[rq3_lighting_df["lighting_condition"] == light_val].set_index("router")
+            if sub.empty:
+                continue
+            vals = [float(sub.loc[r, "timely_acc_m15_pct"]) if r in sub.index else np.nan for r in present_r]
+            ax1.bar(x + offset, vals, width=w, color=color, alpha=0.88, label=f"{light_val} (F15 acc)")
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(present_r, rotation=20, ha="right", fontsize=8.5)
+        ax1.set_ylabel("Đúng tính đến F15 (%)")
+        ax1.set_title("RQ3 Online: Ngày vs Đêm (ngưỡng khóa trên dev_cal)")
+        ax1.legend(fontsize=8)
+        ax1.grid(axis="y", alpha=0.25)
+
+    fig.suptitle("Ảnh hưởng suy giảm ánh sáng tự nhiên (Ban ngày vs Ban đêm)", fontsize=11)
+    out_path = os.fspath(out_path)
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
+def plot_early_exit_tradeoff_curve(curve_df: pd.DataFrame, out_path):
+    """Plot F0-answered rate vs final F15 accuracy across calibrated deferral budgets."""
+    if curve_df.empty:
+        raise ValueError("curve_df is empty; cannot plot early-exit tradeoff curve")
+    fig, ax = plt.subplots(figsize=(7.2, 4.6), layout="constrained")
+
+    for r_key, style, color in [
+        ("g1_roi", "-o", "#2b6cb0"),
+        ("margin", "-s", "#2f855a"),
+        ("g0", "--^", "#805ad5"),
+        ("confidence", ":d", "#718096"),
+    ]:
+        sub = curve_df[curve_df["router"] == r_key].sort_values("pct_exit_f0")
+        if sub.empty:
+            continue
+        ax.plot(sub["pct_exit_f0"], sub["timely_acc_m15_pct"], style, color=color, linewidth=1.6, markersize=4.5, label=sub["label"].iloc[0])
+        pt10 = sub[np.isclose(sub["cal_budget"], 0.10, atol=1e-9)]
+        if not pt10.empty:
+            ax.scatter(pt10["pct_exit_f0"], pt10["timely_acc_m15_pct"], s=85, edgecolors="#1a202c", facecolors=color, zorder=5)
+
+    for ref_key, marker, color in [
+        ("frame0", "*", "#dd6b20"),
+        ("frame15", "P", "#c53030"),
+        ("always_both", "X", "#1a202c"),
+    ]:
+        ref = curve_df[curve_df["router"] == ref_key]
+        if not ref.empty:
+            r0 = ref.iloc[0]
+            ax.scatter([float(r0["pct_exit_f0"])], [float(r0["timely_acc_m15_pct"])], marker=marker, s=110, color=color, zorder=6, label=f"{r0['label']} ({r0['cnn_passes_per_track']:.1f} CNN)")
+
+    ax.set_xlabel("Tỷ lệ biển trả lời được ngay tại F0 (%)")
+    ax.set_ylabel("Độ chính xác cuối tính đến F15 (%)")
+    ax.set_title("Đánh đổi giữa trả lời sớm tại F0 và độ chính xác cuối (ảnh sạch)")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8, loc="best")
+    out_path = os.fspath(out_path)
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    return out_path
+
+
 def write_proposal_summary(
     out_dir: Path,
     table1_df: pd.DataFrame,
@@ -1700,16 +2447,40 @@ def write_proposal_summary(
     rq3_df: pd.DataFrame,
     boot_df: pd.DataFrame,
     meta: dict,
+    multiseed_contrasts_df: pd.DataFrame | None = None,
+    multiseed_boot_df: pd.DataFrame | None = None,
+    overlap_display_df: pd.DataFrame | None = None,
+    roi_strat_df: pd.DataFrame | None = None,
+    interaction_df: pd.DataFrame | None = None,
+    horizon_df: pd.DataFrame | None = None,
+    power_df: pd.DataFrame | None = None,
+    lighting_rq1_df: pd.DataFrame | None = None,
+    lighting_boot_df: pd.DataFrame | None = None,
+    day_to_night_df: pd.DataFrame | None = None,
+    lighting_oracle_comp_df: pd.DataFrame | None = None,
+    lighting_rq3_horizon_df: pd.DataFrame | None = None,
+    has_lighting_figure: bool = False,
 ) -> Path:
-    """Write concise Vietnamese proposal_summary.md covering Tables 1-2, H1 bootstrap, RQ2, and RQ3."""
+    """Write comprehensive Vietnamese proposal_summary.md covering all revision and LISA analyses."""
     out_dir = Path(out_dir)
+    repo_url = str(meta.get("repo_url", "https://github.com/ToanThinh1208/taimma-voi-defer")).rstrip("/")
+    git_sha = str(meta.get("current_git_sha", "") or "")
+    commit_url = f"{repo_url}/tree/{git_sha}" if git_sha and git_sha != "unknown" else repo_url
+    train_seeds_str = ",".join(str(s) for s in meta.get("train_seeds", [meta.get("primary_seed", 17)]))
+    dataset_key = str(meta.get("dataset", "gtsrb"))
+    dataset_label = str(meta.get("dataset_display_name", "GTSRB"))
+    config_rel = f"configs/{dataset_key}.yaml"
+    n_pool_val = int(table2_df["N"].iloc[0]) if not table2_df.empty else 0
+
     lines = [
-        "# Báo cáo kết quả thực nghiệm TAIMMA GTSRB (Proposal ngoài mẫu 3 fold)",
+        f"# Báo cáo kết quả thực nghiệm TAIMMA {dataset_label} (Proposal ngoài mẫu 3 fold)",
         "",
-        f"- Chế độ: `{meta.get('run_mode')}` | Mốc đề xuất: `{meta.get('historical_commit_sha', '')}` | Code hiện tại: `{meta.get('current_git_sha', '')}`",
-        f"- Seed chính: `{meta.get('primary_seed')}` | Fusion: `{meta.get('primary_fusion', 'mean')}` | Quota: `10%` | Bootstrap: `{meta.get('bootstrap_samples', 0):,}`",
+        f"- Bộ dữ liệu: `{dataset_label}` (`{dataset_key}`) | Số lớp: `{meta.get('num_classes', 43)}` | Kho mã nguồn: {repo_url} · Commit chạy: {commit_url}",
+        f"- Chế độ: `{meta.get('run_mode')}` | Mốc đề xuất gốc: `{meta.get('historical_commit_sha', '')}` | Nguồn manifest: `{meta.get('manifest_source', 'generated_from_split_seed')}`",
+        f"- Seed chia dữ liệu (`split_seed`): `{meta.get('split_seed', 17)}` | Seed huấn luyện (`train_seeds`): `[{train_seeds_str}]` | Seed phá hòa: `{meta.get('tie_break_seed', 202604)}` | Seed bootstrap: `{meta.get('bootstrap_seed', 17)}`",
+        f"- Fusion: `{meta.get('primary_fusion', 'mean')}` | Quota chính: `10%` | Bootstrap: `{meta.get('bootstrap_samples', 0):,}` | Cấu hình: `{config_rel}` | Manifest: `manifest.csv` | Khóa giao thức: `protocol_lock.json`",
         "",
-        "## Bảng 1. Kiểm kê dữ liệu, tách pilot và chia 3 fold ngoài",
+        "## Bảng 1. Kiểm kê dữ liệu, kiểm tra chống rò rỉ và chia 3 fold ngoài",
         "",
         "| Mục | Giá trị | Ghi chú |",
         "|---|---|---|",
@@ -1719,7 +2490,7 @@ def write_proposal_summary(
 
     lines.extend([
         "",
-        "## Bảng 2. Độ chính xác trên ảnh sạch ở cùng quota 10% (gộp theo số biển qua 3 fold)",
+        "## Bảng 2. Độ chính xác trên ảnh sạch ở cùng quota 10% (seed chuẩn 17, gộp theo số track qua 3 fold)",
         "",
         "| Router | N | Lượt | Accuracy (%) | Sửa sai | Làm sai | Tăng ròng (g) | Δ vs Margin (pp) | Δ vs g0 (pp) |",
         "|---|---:|---:|---:|---:|---:|---:|---|---|",
@@ -1729,10 +2500,78 @@ def write_proposal_summary(
             f"| {r[1]} | {r[2]} | {r[3]} | {r[4]:.3f} | {r[5]:.2f} | {r[6]:.2f} | {r[7]:.2f} | {r[8] or '-'} | {r[9] or '-'} |"
         )
 
+    if multiseed_boot_df is not None and not multiseed_boot_df.empty:
+        lines.extend([
+            "",
+            f"## Tổng hợp đa seed trên cùng {n_pool_val:,} track (tách biệt ROI − Margin và ROI − g0)",
+            "",
+            "| Phép so | Nhóm | TB (pp) | SD qua seed | Min–Max (pp) | CI 95% theo track (pp) | p_value | p_holm |",
+            "|---|---|---:|---:|---|---|---:|---:|",
+        ])
+        for r in multiseed_boot_df.itertuples(index=False):
+            ph = f"{r.p_holm:.4f}" if np.isfinite(r.p_holm) else "-"
+            lines.append(
+                f"| {r.label} | {r.family} | {r.mean_diff_pp:+.3f} | {r.sd_seed_diff_pp:.3f} | "
+                f"[{r.min_diff_pp:+.3f}, {r.max_diff_pp:+.3f}] | [{r.ci_low_pp:+.3f}, {r.ci_high_pp:+.3f}] | {r.p_value:.4f} | {ph} |"
+            )
+    elif multiseed_contrasts_df is not None and not multiseed_contrasts_df.empty:
+        lines.extend([
+            "",
+            f"## Tổng hợp đa seed trên cùng {n_pool_val:,} track",
+            "",
+            "| Phép so | Nhóm | TB (pp) | SD | Min–Max (pp) |",
+            "|---|---|---:|---:|---|",
+        ])
+        for r in multiseed_contrasts_df.itertuples(index=False):
+            lines.append(
+                f"| {r.label} | {r.family} | {r.mean_diff_pp:+.3f} | {r.sd_diff_pp:.3f} | [{r.min_diff_pp:+.3f}, {r.max_diff_pp:+.3f}] |"
+            )
+
+    if overlap_display_df is not None and not overlap_display_df.empty:
+        lines.extend([
+            "",
+            "## Bảng 5. Đối chiếu lượt chọn giữa Ridge + ROI và Confidence (quota 10%, ảnh sạch)",
+            "",
+            "| Fold | N | Tổng quota (k) | Cả hai chọn | Chỉ một bên chọn (mỗi bên) | Riêng ROI ròng | Riêng Conf ròng | Chênh ròng |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in overlap_display_df.itertuples(index=False):
+            lines.append(
+                f"| {r[0]} | {r[3]} | {r[4]} | {r[5]} | {r[6]} | {r[9]:+d} | {r[12]:+d} | {r[13]:+d} |"
+            )
+
+    if roi_strat_df is not None and not roi_strat_df.empty:
+        lines.extend([
+            "",
+            "## Phân tích thăm dò: Phân tầng theo kích thước ROI (ngưỡng 1/3 và 2/3 học trên dev_fit)",
+            "",
+            "| Router | Nhóm ROI | N | Lượt TB | Δ lượt vs g0 | Sửa sai TB | Làm sai TB | Ròng TB | Δ ròng vs g0 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in roi_strat_df[roi_strat_df["router"].isin(["g0", "g1_roi", "margin", "g1_roi_interact"])].itertuples(index=False):
+            lines.append(
+                f"| {r.router_label} | {r.stratum_label} | {r.n_tracks} | {r.mean_selected:.1f} | "
+                f"{r.mean_delta_selected_vs_g0:+.1f} | {r.mean_fixed_errors:.1f} | {r.mean_introduced_errors:.1f} | "
+                f"{r.mean_net_gain:+.1f} | {r.mean_net_diff_vs_g0:+.1f} |"
+            )
+
+    if interaction_df is not None and not interaction_df.empty:
+        lines.extend([
+            "",
+            "## Phân tích thăm dò: Tương tác ROI×Margin vs đối chứng Crop×Margin (cùng split & alpha grid)",
+            "",
+            "| Phép so | TB (pp) | SD | Min–Max (pp) |",
+            "|---|---:|---:|---|",
+        ])
+        for r in interaction_df.itertuples(index=False):
+            lines.append(
+                f"| {r.label} | {r.mean_diff_pp:+.3f} | {r.sd_diff_pp:.3f} | [{r.min_diff_pp:+.3f}, {r.max_diff_pp:+.3f}] |"
+            )
+
     if boot_df is not None and not boot_df.empty:
         lines.extend([
             "",
-            "## Kiểm định giả thuyết H1 và các tương phản phụ (Bootstrap ghép cặp theo biển)",
+            "## Kiểm định giả thuyết H1 và các tương phản phụ trên seed chuẩn 17 (Bootstrap ghép cặp theo biển)",
             "",
             "| Phép so | Nhóm | Chênh (pp) | CI 95% cố định (pp) | CI 95% xếp lại top-k | p_value | p_holm | H1 (>0) | Mốc +1pp |",
             "|---|---|---:|---|---|---:|---:|:---:|:---:|",
@@ -1748,7 +2587,7 @@ def write_proposal_summary(
     if rq2_df is not None and not rq2_df.empty:
         lines.extend([
             "",
-            "## RQ2. Hai cận Oracle trên cặp điều kiện cùng Frame-0",
+            "## RQ2. Hai cận Oracle trên cặp điều kiện cùng Frame-0 (F0 trả lời khi bỏ qua, fusion khi chọn)",
             "",
             "| Cặp điều kiện | Router | Router (%) | Oracle chung (%) | Oracle riêng (%) | Khoảng cách→chung (pp) | Chung→riêng (pp) |",
             "|---|---|---:|---:|---:|---:|---:|",
@@ -1759,10 +2598,40 @@ def write_proposal_summary(
                 f"{r.acc_oracle_separate_pct:.2f} | {r.gap_router_to_shared_pp:+.2f} | {r.gap_shared_to_separate_pp:+.2f} |"
             )
 
+    if horizon_df is not None and not horizon_df.empty:
+        lines.extend([
+            "",
+            "## RQ3. So sánh chính sách theo thời hạn trả lời F0 vs F15 (ảnh sạch; thời gian T4 chỉ là xử lý ảnh)",
+            "",
+            "| Chính sách | Trả lời được tại F0 (%) | Đúng tại F0 / toàn bộ biển (%) | Đúng tính đến F15 (%) | Lượt CNN/biển | TB xử lý (ms) | P95 xử lý (ms) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in horizon_df.itertuples(index=False):
+            lines.append(
+                f"| {r[3]} | {r[5]:.2f} | {r[6]:.2f} | {r[7]:.2f} | {r[8]:.3f} | {r[9]:.3f} | {r[10]:.3f} |"
+            )
+        lines.append("")
+        lines.append("*Lưu ý phạm vi*: Chỉ gọi các mốc là `F0` và `F15`; giá trị ms là thời gian xử lý trên GPU ở batch 1 (không đo khoảng chờ vật lý giữa khung `D`). Nếu mọi biển đều được phép chờ `F15`, `F15-only` là lựa chọn 1 lượt CNN đạt độ chính xác cao nhất; router tạo đánh đổi ở giữa khi cần trả lời sớm một phần biển tại `F0`.")
+
+    if power_df is not None and not power_df.empty:
+        lines.extend([
+            "",
+            "## Phân tích độ nhạy cỡ mẫu theo bất đồng đúng/sai ghép cặp (mục tiêu +1,0 pp, α=0,05)",
+            "",
+            "| Phép so | Lượt chọn riêng | A đúng riêng | B đúng riêng | Bất đồng đúng/sai | Tỷ lệ bất đồng | Power hiện tại | N (giải tích) | N (mô phỏng 80%) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in power_df.itertuples(index=False):
+            lines.append(
+                f"| {r.label} | {r.mean_only_a_selected:.1f} | {r.mean_n_only_a_correct:.1f} | {r.mean_n_only_b_correct:.1f} | "
+                f"{r.mean_n_disagree_correctness:.1f} | {100.0 * r.p_disagree_correctness:.2f}% | "
+                f"{100.0 * r.achieved_power_at_current_n:.1f}% | {r.analytical_n_for_target_power} | {r.sim_n_for_target_power} |"
+            )
+
     if rq3_df is not None and not rq3_df.empty:
         lines.extend([
             "",
-            "## RQ3. Replay online theo ngưỡng 10% khóa trên dev_cal (chỉ thời gian xử lý)",
+            "## RQ3 chi tiết qua mọi điều kiện (ngưỡng 10% khóa trên dev_cal, chỉ thời gian xử lý)",
             "",
             "| Điều kiện | Policy | Đúng kịp M0 (%) | Đúng kịp M15 (%) | Quota thực (%) | CNN/biển | Mean (ms) | P95 (ms) |",
             "|---|---|---:|---:|---:|---:|---:|---:|",
@@ -1773,12 +2642,90 @@ def write_proposal_summary(
                 f"{r.actual_defer_rate_pct:.2f} | {r.cnn_passes_per_track:.3f} | {r.mean_ms:.3f} | {r.p95_ms:.3f} |"
             )
 
+    if lighting_rq1_df is not None and not lighting_rq1_df.empty:
+        lines.extend([
+            "",
+            "## Phân tích điều kiện ánh sáng thực tế: Ban ngày vs Ban đêm (ảnh gốc không làm mờ nhân tạo)",
+            "",
+            "| Ánh sáng | Router | N | Accuracy (%) | F0 (%) | Always Both (%) | Oracle (%) | Gap→Oracle (pp) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for r in lighting_rq1_df.itertuples(index=False):
+            lines.append(
+                f"| {r.lighting_condition} | {r.label} | {r.n_tracks_per_seed} | {r.mean_acc_pct:.2f} | "
+                f"{r.mean_f0_acc_pct:.2f} | {r.mean_always_both_acc_pct:.2f} | {r.mean_oracle_acc_pct:.2f} | {r.mean_oracle_gap_pp:+.2f} |"
+            )
+
+    if lighting_boot_df is not None and not lighting_boot_df.empty:
+        lines.extend([
+            "",
+            "### Bootstrap tương phản theo từng điều kiện ánh sáng",
+            "",
+            "| Ánh sáng | Phép so | Nhóm | TB (pp) | CI 95% (pp) | p_value |",
+            "|---|---|---|---:|---|---:|",
+        ])
+        for r in lighting_boot_df[lighting_boot_df["router_a"].isin(["g1_roi", "g0"])].itertuples(index=False):
+            lines.append(
+                f"| {r.lighting_condition} | {r.label} | {r.family} | {r.mean_diff_pp:+.3f} | "
+                f"[{r.ci_low_pp:+.3f}, {r.ci_high_pp:+.3f}] | {r.p_value:.4f} |"
+            )
+
+    if day_to_night_df is not None and not day_to_night_df.empty:
+        lines.extend([
+            "",
+            "### Thử nghiệm chuyển miền thực tế: Huấn luyện & hiệu chỉnh trên Ban ngày → Kiểm tra trên Ban đêm",
+            "",
+            "| Chế độ đánh giá | Tập test | Router | N | Accuracy (%) | Quota thực (%) | Tăng ròng |",
+            "|---|---|---|---:|---:|---:|---:|",
+        ])
+        for r in day_to_night_df.itertuples(index=False):
+            lines.append(
+                f"| {r.eval_regime} | {r.test_lighting} | {r.label} | {r.n_tracks_per_seed} | "
+                f"{r.mean_acc_pct:.2f} | {r.mean_defer_rate_pct:.2f} | {r.mean_net_gain:+.1f} |"
+            )
+
+    if lighting_oracle_comp_df is not None and not lighting_oracle_comp_df.empty:
+        lines.extend([
+            "",
+            "### So sánh suy giảm tự nhiên (Ngày vs Đêm) và nhiễu nhân tạo (Blur / Motion) ở cận Oracle",
+            "",
+            "| Điều kiện | Ánh sáng | Nguồn suy giảm | Router | Accuracy (%) | Oracle (%) | Gap→Oracle (pp) |",
+            "|---|---|---|---|---:|---:|---:|",
+        ])
+        for r in lighting_oracle_comp_df[lighting_oracle_comp_df["router"].isin(["margin", "g0", "g1_roi"])].itertuples(index=False):
+            lines.append(
+                f"| {r.condition} | {r.lighting_condition} | {r.degradation_source} | {r.router} | "
+                f"{r.router_acc_pct:.2f} | {r.oracle_acc_pct:.2f} | {r.oracle_gap_pp:+.2f} |"
+            )
+
+    if lighting_rq3_horizon_df is not None and not lighting_rq3_horizon_df.empty:
+        lines.extend([
+            "",
+            "### RQ3 Online theo điều kiện ánh sáng thực tế (Ban ngày vs Ban đêm)",
+            "",
+            "| Ánh sáng | Chính sách | Trả lời F0 (%) | Đúng tại F0 (%) | Đúng đến F15 (%) | CNN/track | Mean (ms) |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ])
+        for r in lighting_rq3_horizon_df.itertuples(index=False):
+            lines.append(
+                f"| {r[0]} | {r[4]} | {r[6]:.2f} | {r[7]:.2f} | {r[8]:.2f} | {r[9]:.3f} | {r[10]:.3f} |"
+            )
+
     lines.extend([
         "",
         "![Hình 1](figure1_dual_oracle_bounds.png)",
         "",
         "![Hình 2](figure2_timely_accuracy_cost.png)",
+        "",
+        "![Hình ổn định qua seed](figure_seed_stability_contrasts.png)",
+        "",
+        "![Đường cong trả lời sớm F0](figure_early_exit_tradeoff.png)",
     ])
+    if has_lighting_figure:
+        lines.extend([
+            "",
+            "![Ban ngày vs Ban đêm](figure_lighting_day_vs_night.png)",
+        ])
     out_file = out_dir / "proposal_summary.md"
     out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_file
