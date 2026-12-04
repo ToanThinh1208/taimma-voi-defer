@@ -498,6 +498,13 @@ def _parse_seed_list_env(raw_val: str | None) -> list[int] | None:
     return [int(tok.strip()) for tok in raw_val.split(",") if tok.strip()]
 
 
+DEFAULT_KAGGLE_DATASETS = {
+    "gtsrb": "meowmeowmeowmeowmeow/gtsrb-german-traffic-sign",
+    "lisa_sign": "omkarnadkarni/lisa-traffic-sign",
+    "lisa_light": "mbornoe/lisa-traffic-light-dataset",
+}
+
+
 def setup_notebook_run(
     run_mode: str | None = None,
     repo: Path | str | None = None,
@@ -508,6 +515,8 @@ def setup_notebook_run(
     reuse_seed17_dir=None,
     enforce_seed17_regression: bool | None = None,
     dataset: str | None = None,
+    data_path=None,
+    kaggle_dataset: str | None = None,
 ) -> dict:
     """One-call setup for Kaggle/local notebook runs (supports gtsrb, lisa_sign, and lisa_light)."""
     mode = run_mode or os.environ.get("VOI_RUN_MODE", "full")
@@ -525,11 +534,45 @@ def setup_notebook_run(
         None if env_enforce is None or not env_enforce.strip() else (env_enforce.strip() == "1")
     )
 
+    cfg_path = repo_path / f"configs/{eff_dataset}.yaml"
+    if not cfg_path.is_file():
+        cfg_path = repo_path / "configs/gtsrb.yaml"
+    cfg_hint = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+
     data_env = _clean_env_path("VOI_DATA")
-    if data_env:
+    if data_path is not None:
+        data_arg = str(data_path)
+    elif data_env:
         data_arg = data_env
     elif mode == "full" or smoke_mode == "dataset":
-        data_arg = "/kaggle/input"
+        kaggle_input = Path("/kaggle/input")
+        found_in_input = False
+        if kaggle_input.is_dir():
+            try:
+                resolve_dataset_root(kaggle_input, dataset=eff_dataset, cfg=cfg_hint)
+                found_in_input = True
+            except (ValueError, FileNotFoundError):
+                found_in_input = False
+        if found_in_input:
+            data_arg = str(kaggle_input)
+        elif os.environ.get("VOI_AUTO_DOWNLOAD_KAGGLEHUB", "1") == "1":
+            slug = kaggle_dataset or _clean_env_path("VOI_KAGGLE_DATASET") or DEFAULT_KAGGLE_DATASETS.get(eff_dataset)
+            if slug:
+                try:
+                    import kagglehub  # type: ignore
+
+                    data_arg = str(kagglehub.dataset_download(slug))
+                    print(f"Downloaded dataset {slug!r} via kagglehub -> {data_arg}")
+                except Exception as exc:
+                    raise ValueError(
+                        f"Dataset {eff_dataset!r} was not found under /kaggle/input and auto-download via "
+                        f"kagglehub.dataset_download({slug!r}) failed ({exc}). "
+                        f"Attach {slug!r} via Kaggle 'Add Input', install kagglehub, or set VOI_DATA."
+                    ) from exc
+            else:
+                data_arg = str(kaggle_input)
+        else:
+            data_arg = str(kaggle_input)
     else:
         data_arg = None
 
@@ -568,9 +611,6 @@ def setup_notebook_run(
     else:
         default_out = f"/kaggle/working/results_{eff_dataset}" if mode == "full" else f"/kaggle/working/results_{eff_dataset}_smoke"
     out_arg = _clean_env_path("VOI_PROPOSAL_OUT") or default_out
-    cfg_path = repo_path / f"configs/{eff_dataset}.yaml"
-    if not cfg_path.is_file():
-        cfg_path = repo_path / "configs/gtsrb.yaml"
 
     ctx = stage0_setup_and_provenance(
         run_mode=mode,

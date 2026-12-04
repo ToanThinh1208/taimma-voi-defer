@@ -1,9 +1,11 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -11,12 +13,14 @@ import yaml
 
 from voi.data import build_proposal_manifest, read_image, roi_crop_correlation
 from voi.lisa import (
+    _read_lisa_csv,
     create_synthetic_lisa_light_dataset,
     create_synthetic_lisa_sign_dataset,
+    lisa_sign_root,
     scan_lisa_light_tracks_pre_dedup,
     scan_lisa_sign_tracks_pre_dedup,
 )
-from voi.proposal_pipeline import run_proposal_all
+from voi.proposal_pipeline import run_proposal_all, setup_notebook_run
 from voi.run import main as run_cli_main
 
 REPO = Path(__file__).resolve().parents[1]
@@ -171,6 +175,90 @@ class LisaDatasetTest(unittest.TestCase):
             status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
             self.assertTrue(status["complete"])
             self.assertEqual(status["dataset"], "lisa_sign")
+
+    def test_lisa_sign_root_multiple_frame_csvs_and_sibling_images(self):
+        cfg = yaml.safe_load((REPO / "configs/lisa_sign.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "multi_csv_sign"
+            (root / "vid0").mkdir(parents=True)
+            (root / "vid1").mkdir(parents=True)
+            # Multiple frameAnnotations*.csv without allAnnotations.csv -> must resolve to root.
+            (root / "vid0/frameAnnotations.csv").write_text("Filename;Annotation tag\n", encoding="utf-8")
+            (root / "vid1/frameAnnotations.csv").write_text("Filename;Annotation tag\n", encoding="utf-8")
+            from PIL import Image
+
+            Image.new("RGB", (32, 32), (100, 120, 140)).save(root / "vid0/sample.png")
+            resolved = lisa_sign_root(root)
+            self.assertEqual(resolved.resolve(), root.resolve())
+
+            # Sibling annotations/allAnnotations.csv + BOM + underscored headers.
+            sib_root = Path(d) / "sibling_sign"
+            create_synthetic_lisa_sign_dataset(sib_root, n_classes=3, tracks_per_class=6, seed=23)
+            ann_dir = sib_root / "annotations"
+            ann_dir.mkdir(parents=True)
+            orig_csv = sib_root / "allAnnotations.csv"
+            df_raw = pd.read_csv(orig_csv, sep=";", dtype=str, keep_default_na=False)
+            df_raw.columns = [
+                "filename",
+                "annotation_tag",
+                "upper_left_corner_x",
+                "upper_left_corner_y",
+                "lower_right_corner_x",
+                "lower_right_corner_y",
+                "occluded,on_another_road",
+                "origin_file",
+                "origin_frame_number",
+                "origin_track",
+                "origin_track_frame_number",
+            ]
+            bom_csv = ann_dir / "allAnnotations.csv"
+            bom_csv.write_bytes(b"\xef\xbb\xbf" + df_raw.to_csv(sep=";", index=False).encode("utf-8"))
+            orig_csv.unlink()
+
+            parsed_df = _read_lisa_csv(bom_csv)
+            self.assertIn("annotation_tag", parsed_df.columns)
+            self.assertIn("origin_track", parsed_df.columns)
+            self.assertIn("x1", parsed_df.columns)
+
+            sib_resolved = lisa_sign_root(sib_root)
+            self.assertEqual(sib_resolved.resolve(), sib_root.resolve())
+            pre_df, _, meta = scan_lisa_sign_tracks_pre_dedup(sib_root, cfg)
+            self.assertEqual(meta["num_classes"], 3)
+            self.assertGreaterEqual(len(pre_df), 18)
+
+    def test_setup_notebook_run_kagglehub_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = Path(d) / "dl_lisa_sign"
+            out_dir = Path(d) / "out_nb"
+            create_synthetic_lisa_sign_dataset(data_dir, n_classes=3, tracks_per_class=6, seed=17)
+
+            mock_download = MagicMock(return_value=str(data_dir))
+            fake_kagglehub = SimpleNamespace(dataset_download=mock_download)
+            orig_is_dir = Path.is_dir
+
+            def _fake_is_dir(path_self):
+                if path_self.as_posix().endswith("/kaggle/input"):
+                    return False
+                return orig_is_dir(path_self)
+
+            env_updates = {
+                "VOI_DATA": "",
+                "VOI_KAGGLE_DATASET": "",
+                "VOI_AUTO_DOWNLOAD_KAGGLEHUB": "1",
+                "VOI_PROPOSAL_OUT": str(out_dir),
+            }
+            with patch.dict(os.environ, env_updates, clear=False), patch.dict(
+                sys.modules, {"kagglehub": fake_kagglehub}
+            ), patch.object(Path, "is_dir", _fake_is_dir):
+                ctx = setup_notebook_run(
+                    run_mode="full",
+                    repo=REPO,
+                    dataset="lisa_sign",
+                    train_seeds=[17],
+                )
+
+            mock_download.assert_called_once_with("omkarnadkarni/lisa-traffic-sign")
+            self.assertEqual(Path(ctx["data_root"]).resolve(), data_dir.resolve())
 
 
 if __name__ == "__main__":

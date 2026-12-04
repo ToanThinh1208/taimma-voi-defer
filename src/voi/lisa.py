@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import os
 import re
 from pathlib import Path
 
@@ -38,25 +39,36 @@ _COL_ALIASES = {
 
 def _find_lisa_sign_csvs(path: Path) -> list[Path]:
     path = Path(path)
-    if (path / "allAnnotations.csv").is_file():
-        return [path / "allAnnotations.csv"]
-    all_ann = sorted(path.rglob("allAnnotations.csv"))
+    if not path.exists():
+        return []
+    csv_files = sorted(p for p in path.rglob("*.csv") if p.is_file())
+    all_ann = [p for p in csv_files if p.name.lower() == "allannotations.csv"]
     if all_ann:
         return all_ann
     cands = [
-        p for p in sorted(path.rglob("frameAnnotations*.csv"))
-        if "box" not in p.name.lower() and "bulb" not in p.name.lower()
+        p for p in csv_files
+        if p.name.lower().startswith("frameannotations")
+        and "box" not in p.name.lower()
+        and "bulb" not in p.name.lower()
     ]
     return cands
 
 
 def _find_lisa_light_csvs(path: Path, annotation_mode: str = "box") -> list[Path]:
     path = Path(path)
-    target = "frameAnnotationsBULB.csv" if str(annotation_mode).lower() == "bulb" else "frameAnnotationsBOX.csv"
-    matches = sorted(path.rglob(target))
-    if not matches and str(annotation_mode).lower() == "box":
-        matches = sorted(path.rglob("frameAnnotations.csv"))
+    if not path.exists():
+        return []
+    mode = str(annotation_mode).lower()
+    target = "frameannotationsbulb.csv" if mode == "bulb" else "frameannotationsbox.csv"
+    csv_files = sorted(p for p in path.rglob("*.csv") if p.is_file())
+    matches = [p for p in csv_files if p.name.lower() == target]
+    if not matches and mode == "box":
+        matches = [p for p in csv_files if p.name.lower() == "frameannotations.csv"]
     return matches
+
+
+def _dir_has_images(path: Path) -> bool:
+    return any(f.is_file() and f.suffix.lower() in IMAGE_EXTS for f in path.rglob("*"))
 
 
 def lisa_sign_root(path) -> Path:
@@ -67,16 +79,15 @@ def lisa_sign_root(path) -> Path:
     csvs = _find_lisa_sign_csvs(p)
     if not csvs:
         raise ValueError(f"Could not find LISA Traffic Sign annotations (allAnnotations.csv) under {p}")
+    p_res = p.resolve()
     parents = [c.resolve().parent for c in csvs]
-    if len(parents) == 1:
-        return parents[0]
-    common = Path(*Path(parents[0]).parts[:1])
-    for cand_parts in zip(*(pt.parts for pt in parents)):
-        if len(set(cand_parts)) == 1:
-            common = Path(*cand_parts)
-        else:
-            break
-    return common
+    common = parents[0] if len(parents) == 1 else Path(os.path.commonpath([str(pt) for pt in parents]))
+    cur = common
+    while not _dir_has_images(cur):
+        if cur == p_res or p_res not in cur.parents:
+            return p_res
+        cur = cur.parent
+    return cur
 
 
 def lisa_light_root(path, annotation_mode: str = "box") -> Path:
@@ -152,14 +163,14 @@ def dataset_data_sha(root: Path, dataset: str = "gtsrb", cfg: dict | None = None
 
 def _read_lisa_csv(csv_path: Path) -> pd.DataFrame:
     """Read a LISA semicolon- or comma-delimited annotation CSV with normalized columns."""
-    with open(csv_path, "r", encoding="utf-8", errors="replace") as f:
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
         sample = f.read(4096)
     first_line = sample.splitlines()[0] if sample.splitlines() else ""
     sep = ";" if first_line.count(";") >= first_line.count(",") else ","
-    df = pd.read_csv(csv_path, sep=sep, dtype=str, keep_default_na=False)
+    df = pd.read_csv(csv_path, sep=sep, dtype=str, keep_default_na=False, encoding="utf-8-sig")
     rename_map = {}
     for col in df.columns:
-        norm = re.sub(r"\s+", " ", str(col).strip()).lower()
+        norm = re.sub(r"[\s_]+", " ", str(col).strip()).lower()
         rename_map[col] = _COL_ALIASES.get(norm, norm)
     df = df.rename(columns=rename_map)
 
@@ -217,6 +228,18 @@ def _resolve_lisa_image_path(
 
     if norm_fn in by_rel:
         return norm_fn, None
+
+    # 1b. Case-insensitive relative / suffix match in by_rel.
+    norm_low = norm_fn.lower()
+    suffix = "/" + norm_low
+    suffix_cands = [p for rel, p in by_rel.items() if rel.lower() == norm_low or rel.lower().endswith(suffix)]
+    if len(suffix_cands) == 1:
+        return suffix_cands[0].relative_to(root_res).as_posix(), None
+    if len(suffix_cands) > 1:
+        hashes = {file_hash(c) for c in suffix_cands}
+        if len(hashes) == 1:
+            chosen = sorted(suffix_cands, key=lambda c: (len(c.parts), c.as_posix()))[0]
+            return chosen.relative_to(root_res).as_posix(), None
 
     # 2. Basename lookup (handles Kaggle dayTraining/ -> dayTrain/dayClipX/frames/ quirks).
     bname = Path(norm_fn).name.lower()
