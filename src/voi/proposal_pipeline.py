@@ -505,6 +505,72 @@ DEFAULT_KAGGLE_DATASETS = {
 }
 
 
+def _is_kaggle_batch() -> bool:
+    return os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "").strip().lower() == "batch"
+
+
+def download_kaggle_dataset(slug: str) -> str:
+    """Download a public Kaggle dataset via kagglehub, safely falling back to HTTP in batch sessions."""
+    try:
+        import kagglehub  # type: ignore
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "kagglehub"], check=True)
+        import kagglehub  # type: ignore
+
+    if not _is_kaggle_batch():
+        try:
+            return str(kagglehub.dataset_download(slug))
+        except Exception as first_exc:
+            in_proc_err = first_exc
+    else:
+        in_proc_err = None
+
+    # Fallback 1: force HTTP resolver in-process (bypasses DatasetKaggleCacheResolver attach API).
+    prev_disable = os.environ.get("DISABLE_KAGGLE_CACHE")
+    os.environ["DISABLE_KAGGLE_CACHE"] = "1"
+    try:
+        return str(kagglehub.dataset_download(slug))
+    except Exception as exc1:
+        fallback1_err = exc1
+    finally:
+        if prev_disable is None:
+            os.environ.pop("DISABLE_KAGGLE_CACHE", None)
+        else:
+            os.environ["DISABLE_KAGGLE_CACHE"] = prev_disable
+
+    # Fallback 2: clean subprocess HTTP download without Kaggle kernel attach/proxy env vars.
+    clean_env = dict(os.environ)
+    clean_env["DISABLE_KAGGLE_CACHE"] = "1"
+    for k in (
+        "KAGGLE_KERNEL_RUN_TYPE",
+        "KAGGLE_DATA_PROXY_TOKEN",
+        "KAGGLE_DATA_PROXY_URL",
+        "KAGGLE_DATA_PROXY_PROJECT",
+        "KAGGLE_CACHE_MOUNT_FOLDER",
+    ):
+        clean_env.pop(k, None)
+    cmd = [
+        sys.executable,
+        "-c",
+        "import kagglehub, sys; print('__VOI_KAGGLEHUB_PATH__=' + str(kagglehub.dataset_download(sys.argv[1])))",
+        str(slug),
+    ]
+    try:
+        proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=True)
+    except Exception as exc2:
+        raise RuntimeError(
+            f"kagglehub download failed for {slug!r} "
+            f"(initial={in_proc_err}, disable_cache={fallback1_err}, subprocess={exc2})"
+        ) from exc2
+
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__VOI_KAGGLEHUB_PATH__="):
+            return line.split("=", 1)[1].strip()
+    raise RuntimeError(
+        f"kagglehub subprocess download for {slug!r} did not emit __VOI_KAGGLEHUB_PATH__=: {proc.stdout!r}"
+    )
+
+
 def setup_notebook_run(
     run_mode: str | None = None,
     repo: Path | str | None = None,
@@ -559,15 +625,14 @@ def setup_notebook_run(
             slug = kaggle_dataset or _clean_env_path("VOI_KAGGLE_DATASET") or DEFAULT_KAGGLE_DATASETS.get(eff_dataset)
             if slug:
                 try:
-                    import kagglehub  # type: ignore
-
-                    data_arg = str(kagglehub.dataset_download(slug))
+                    data_arg = download_kaggle_dataset(slug)
                     print(f"Downloaded dataset {slug!r} via kagglehub -> {data_arg}")
                 except Exception as exc:
                     raise ValueError(
                         f"Dataset {eff_dataset!r} was not found under /kaggle/input and auto-download via "
                         f"kagglehub.dataset_download({slug!r}) failed ({exc}). "
-                        f"Attach {slug!r} via Kaggle 'Add Input', install kagglehub, or set VOI_DATA."
+                        f"Attach {slug!r} via Kaggle '+ Add Input' before 'Save & Run All', "
+                        f"enable Internet for HTTP fallback, or set VOI_DATA."
                     ) from exc
             else:
                 data_arg = str(kaggle_input)

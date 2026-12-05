@@ -19,6 +19,7 @@ LISA_LIGHT_ROI_SOURCE = "lisa_light_fullframe_bbox"
 _COL_ALIASES = {
     "filename": "filename",
     "annotation tag": "annotation_tag",
+    "sign type": "annotation_tag",
     "upper left corner x": "x1",
     "upper left x": "x1",
     "lower right corner x": "x2",
@@ -96,15 +97,35 @@ def lisa_light_root(path, annotation_mode: str = "box") -> Path:
     csvs = _find_lisa_light_csvs(p, annotation_mode=annotation_mode)
     if not csvs:
         raise ValueError(f"Could not find LISA Traffic Light annotations (frameAnnotationsBOX.csv) under {p}")
-    # If passing /kaggle/input, resolve down to the specific dataset slug directory containing the CSVs.
+    # If passing /kaggle/input or nested wrapper dirs, descend to the specific dataset directory containing the CSVs.
     resolved_csvs = [c.resolve() for c in csvs]
-    p_res = p.resolve()
-    if p_res.name == "input" or len(list(p_res.iterdir())) > 0:
-        for child in sorted(p_res.iterdir()):
-            if child.is_dir() and all(child.resolve() in c.parents for c in resolved_csvs):
-                if child.name not in {"dayTrain", "nightTrain", "Annotations", "daySequence1", "daySequence2", "nightSequence1", "nightSequence2"}:
-                    return child.resolve()
-    return p_res
+    cur = p.resolve()
+    stop_names = {
+        "dayTrain",
+        "nightTrain",
+        "Annotations",
+        "daySequence1",
+        "daySequence2",
+        "nightSequence1",
+        "nightSequence2",
+        "sample-dayClip6",
+        "sample-nightClip1",
+    }
+    while cur.is_dir():
+        next_dir = None
+        for child in sorted(cur.iterdir()):
+            if (
+                child.is_dir()
+                and child.name not in stop_names
+                and all(child.resolve() in c.parents for c in resolved_csvs)
+                and _dir_has_images(child)
+            ):
+                next_dir = child.resolve()
+                break
+        if next_dir is None:
+            break
+        cur = next_dir
+    return cur
 
 
 def resolve_dataset_root(path, dataset: str = "gtsrb", cfg: dict | None = None) -> Path:
@@ -229,10 +250,19 @@ def _resolve_lisa_image_path(
     if norm_fn in by_rel:
         return norm_fn, None
 
-    # 1b. Case-insensitive relative / suffix match in by_rel.
+    bname = Path(norm_fn).name.lower()
+    cands = by_name.get(bname, [])
+    if not cands:
+        return None, "missing_image_file"
+
+    # 1b. Case-insensitive relative / suffix match among basename candidates.
     norm_low = norm_fn.lower()
     suffix = "/" + norm_low
-    suffix_cands = [p for rel, p in by_rel.items() if rel.lower() == norm_low or rel.lower().endswith(suffix)]
+    suffix_cands = []
+    for p_cand in cands:
+        rel_low = p_cand.relative_to(root_res).as_posix().lower()
+        if rel_low == norm_low or rel_low.endswith(suffix):
+            suffix_cands.append(p_cand)
     if len(suffix_cands) == 1:
         return suffix_cands[0].relative_to(root_res).as_posix(), None
     if len(suffix_cands) > 1:
@@ -242,10 +272,6 @@ def _resolve_lisa_image_path(
             return chosen.relative_to(root_res).as_posix(), None
 
     # 2. Basename lookup (handles Kaggle dayTraining/ -> dayTrain/dayClipX/frames/ quirks).
-    bname = Path(norm_fn).name.lower()
-    cands = by_name.get(bname, [])
-    if not cands:
-        return None, "missing_image_file"
 
     filtered = list(cands)
     if clip_hint:

@@ -16,11 +16,12 @@ from voi.lisa import (
     _read_lisa_csv,
     create_synthetic_lisa_light_dataset,
     create_synthetic_lisa_sign_dataset,
+    lisa_light_root,
     lisa_sign_root,
     scan_lisa_light_tracks_pre_dedup,
     scan_lisa_sign_tracks_pre_dedup,
 )
-from voi.proposal_pipeline import run_proposal_all, setup_notebook_run
+from voi.proposal_pipeline import download_kaggle_dataset, run_proposal_all, setup_notebook_run
 from voi.run import main as run_cli_main
 
 REPO = Path(__file__).resolve().parents[1]
@@ -259,6 +260,92 @@ class LisaDatasetTest(unittest.TestCase):
 
             mock_download.assert_called_once_with("omkarnadkarni/lisa-traffic-sign")
             self.assertEqual(Path(ctx["data_root"]).resolve(), data_dir.resolve())
+
+    def test_download_kaggle_dataset_batch_disables_kaggle_cache_and_restores_env(self):
+        observed_flags = []
+
+        def _fake_download(slug):
+            observed_flags.append(os.environ.get("DISABLE_KAGGLE_CACHE"))
+            return f"/tmp/dl/{slug}"
+
+        fake_kagglehub = SimpleNamespace(dataset_download=_fake_download)
+        with patch.dict(os.environ, {"KAGGLE_KERNEL_RUN_TYPE": "Batch"}, clear=False), patch.dict(
+            sys.modules, {"kagglehub": fake_kagglehub}
+        ):
+            os.environ.pop("DISABLE_KAGGLE_CACHE", None)
+            out = download_kaggle_dataset("omkarnadkarni/lisa-traffic-sign")
+
+        self.assertEqual(out, "/tmp/dl/omkarnadkarni/lisa-traffic-sign")
+        self.assertEqual(observed_flags, ["1"])
+        self.assertNotIn("DISABLE_KAGGLE_CACHE", os.environ)
+
+    def test_download_kaggle_dataset_backend_error_fallback_and_subprocess_fallback(self):
+        calls = []
+
+        def _retry_ok(slug):
+            calls.append((slug, os.environ.get("DISABLE_KAGGLE_CACHE")))
+            if len(calls) == 1:
+                raise RuntimeError(
+                    'POST failed with: {"errors":["New Datasets cannot be attached in non-interactive sessions."]}'
+                )
+            return "/tmp/http_dl"
+
+        fake_kagglehub = SimpleNamespace(dataset_download=_retry_ok)
+        with patch.dict(os.environ, {"KAGGLE_KERNEL_RUN_TYPE": "Interactive", "DISABLE_KAGGLE_CACHE": "0"}, clear=False), patch.dict(
+            sys.modules, {"kagglehub": fake_kagglehub}
+        ):
+            out = download_kaggle_dataset("omkarnadkarni/lisa-traffic-sign")
+            self.assertEqual(os.environ.get("DISABLE_KAGGLE_CACHE"), "0")
+        self.assertEqual(out, "/tmp/http_dl")
+        self.assertEqual(calls, [("omkarnadkarni/lisa-traffic-sign", "0"), ("omkarnadkarni/lisa-traffic-sign", "1")])
+
+        # When both in-process attempts fail, clean subprocess fallback must strip Kaggle attach/proxy env vars.
+        def _always_fail(_slug):
+            raise RuntimeError("backend attach failed")
+
+        fake_fail_kh = SimpleNamespace(dataset_download=_always_fail)
+        fake_proc = SimpleNamespace(stdout="Downloading...\n__VOI_KAGGLEHUB_PATH__=/tmp/subproc_dl\n")
+        with patch.dict(
+            os.environ,
+            {
+                "KAGGLE_KERNEL_RUN_TYPE": "Batch",
+                "KAGGLE_DATA_PROXY_TOKEN": "tok",
+                "KAGGLE_CACHE_MOUNT_FOLDER": "/kaggle/input",
+            },
+            clear=False,
+        ), patch.dict(sys.modules, {"kagglehub": fake_fail_kh}), patch(
+            "voi.proposal_pipeline.subprocess.run", return_value=fake_proc
+        ) as mock_sub:
+            out_sub = download_kaggle_dataset("mbornoe/lisa-traffic-light-dataset")
+
+        self.assertEqual(out_sub, "/tmp/subproc_dl")
+        sub_env = mock_sub.call_args.kwargs["env"]
+        self.assertEqual(sub_env.get("DISABLE_KAGGLE_CACHE"), "1")
+        self.assertNotIn("KAGGLE_KERNEL_RUN_TYPE", sub_env)
+        self.assertNotIn("KAGGLE_DATA_PROXY_TOKEN", sub_env)
+        self.assertNotIn("KAGGLE_CACHE_MOUNT_FOLDER", sub_env)
+
+    def test_lisa_light_root_nested_kaggle_input_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            kaggle_input = Path(d) / "input"
+            nested_root = kaggle_input / "datasets" / "mbornoe" / "lisa-traffic-light-dataset"
+            create_synthetic_lisa_light_dataset(nested_root, tracks_per_clip_per_class=2, seed=17)
+
+            resolved = lisa_light_root(kaggle_input)
+            self.assertEqual(resolved.resolve(), nested_root.resolve())
+
+    def test_lisa_sign_csv_sign_type_header_alias(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv_path = Path(d) / "allAnnotations.csv"
+            csv_path.write_text(
+                "Filename;Sign Type;Upper Left X;Upper Left Y;Lower Right X;Lower Right Y;Origin track\n"
+                "vid0/f0.png;stop;10;12;30;32;stop_001.avi\n",
+                encoding="utf-8",
+            )
+            df = _read_lisa_csv(csv_path)
+            self.assertIn("annotation_tag", df.columns)
+            self.assertEqual(df.loc[0, "annotation_tag"], "stop")
+            self.assertEqual(df.loc[0, "x1"], "10")
 
 
 if __name__ == "__main__":
