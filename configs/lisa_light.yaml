@@ -54,6 +54,11 @@ lisa:
   annotation_mode: "box"
   label_map: null
   min_roi_side_px: 4
+  track_association: "auto"
+  track_max_frame_gap: 3
+  track_min_iou: 0.15
+  track_max_norm_dist: 1.25
+  track_max_px_per_frame: 45.0
 
 proposal:
   dataset: "lisa_light"

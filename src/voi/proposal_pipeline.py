@@ -844,6 +844,10 @@ def stage1_inventory_pilot_and_lock(ctx: dict) -> dict:
     inv_summary.update(split_summary)
     inv_summary["dataset"] = dataset
     inv_summary["num_classes"] = num_classes
+    if scan_meta.get("track_association_mode") is not None:
+        inv_summary["track_association_mode"] = scan_meta["track_association_mode"]
+    if scan_meta.get("track_association_summary") is not None:
+        inv_summary["track_association_summary"] = scan_meta["track_association_summary"]
     inv_summary["pilot_info"] = {
         k: v for k, v in pilot_info.items() if k not in ("pilot_ids", "pilot_pixel_hashes", "pilot_inventory_records")
     }

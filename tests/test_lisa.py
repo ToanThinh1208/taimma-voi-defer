@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import sys
@@ -10,9 +11,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pandas as pd
 import yaml
+from PIL import Image, ImageDraw
 
 from voi.data import build_proposal_manifest, read_image, roi_crop_correlation
 from voi.lisa import (
+    _draw_light_patch,
     _read_lisa_csv,
     create_synthetic_lisa_light_dataset,
     create_synthetic_lisa_sign_dataset,
@@ -346,6 +349,187 @@ class LisaDatasetTest(unittest.TestCase):
             self.assertIn("annotation_tag", df.columns)
             self.assertEqual(df.loc[0, "annotation_tag"], "stop")
             self.assertEqual(df.loc[0, "x1"], "10")
+
+
+def _create_realistic_kaggle_lisa_light_dataset(root_dir: Path, seed: int = 17) -> None:
+    """Create a realistic nested Kaggle mbornoe/lisa-traffic-light-dataset layout with clip-level Origin track."""
+    rng = np.random.default_rng(int(seed))
+    W, H = 220, 140
+    classes = ["go", "stop", "warning"]
+    clips = [
+        ("dayTrain", "dayClip1", "day"),
+        ("dayTrain", "dayClip2", "day"),
+        ("dayTrain", "dayClip3", "day"),
+        ("nightTrain", "nightClip1", "night"),
+        ("nightTrain", "nightClip2", "night"),
+        ("nightTrain", "nightClip3", "night"),
+    ]
+    cols = [
+        "Filename", "Annotation tag", "Upper left corner X", "Upper left corner Y",
+        "Lower right corner X", "Lower right corner Y",
+        "Origin file", "Origin frame number", "Origin track", "Origin track frame number",
+    ]
+    frame_nums = [0, 2, 4, 5, 7, 9, 11, 13, 15, 17]
+
+    for split_dir, clip_name, lighting in clips:
+        frames_dir = root_dir / split_dir / split_dir / clip_name / "frames"
+        ann_dir = root_dir / "Annotations" / "Annotations" / split_dir / clip_name
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        ann_dir.mkdir(parents=True, exist_ok=True)
+        bg_base = (125, 135, 145) if lighting == "day" else (18, 22, 32)
+        fn_prefix = "dayTraining" if lighting == "day" else "nightTraining"
+        clip_origin = f"{split_dir}/{clip_name}/{clip_name}.mp4"
+        clip_rows = []
+
+        # Two tracks per class per clip sharing every frame, plus 1 transition track in dayClip1.
+        track_specs = []
+        for c_idx, cname in enumerate(classes):
+            for rep in range(2):
+                slot = c_idx * 2 + rep
+                x0 = 12 + slot * 32
+                y0 = 15 + (slot % 2) * 28
+                track_specs.append((cname, cname, x0, y0, rep == 0))
+        if clip_name == "dayClip1":
+            track_specs.append(("go", "warning", 190, 20, False))
+
+        for f_idx, f_num in enumerate(frame_nums):
+            img_name = f"{clip_name}--{f_num:05d}.jpg"
+            bg = tuple(int(max(0, min(255, v + rng.integers(-6, 7)))) for v in bg_base)
+            im = Image.new("RGB", (W, H), bg)
+            draw = ImageDraw.Draw(im)
+
+            for t_i, (tag0, tag1, bx0, by0, has_drop) in enumerate(track_specs):
+                if has_drop and f_num == 4:
+                    # Simulate a 3-frame gap (2 -> 5) that still links within track_max_frame_gap=3.
+                    continue
+                cur_tag = tag0 if f_num < 10 else tag1
+                dx = int(round(f_idx * 0.8))
+                dy = int(round((f_idx * 0.4) if (t_i % 2 == 0) else 0))
+                w = 14 + (f_idx // 3)
+                h = 28 + (f_idx // 2)
+                box = (bx0 + dx, by0 + dy, bx0 + dx + w, by0 + dy + h)
+                _draw_light_patch(draw, cur_tag, box, lighting)
+                clip_rows.append((
+                    f"{fn_prefix}/{img_name}", cur_tag, *box,
+                    clip_origin, f_num, clip_origin, f_num,
+                ))
+
+            im.save(frames_dir / img_name)
+
+        pd.DataFrame(clip_rows, columns=cols).to_csv(ann_dir / "frameAnnotationsBOX.csv", sep=";", index=False)
+
+    # Decoy dayClip10 frame sharing basename with dayClip1 to ensure clip_hint avoids substring collisions.
+    decoy10_dir = root_dir / "dayTrain" / "dayTrain" / "dayClip10" / "frames"
+    decoy10_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (W, H), (240, 20, 20)).save(decoy10_dir / "dayClip1--00000.jpg")
+
+    # Duplicate sample-dayClip1 archive that must be skipped/deprioritized.
+    sample_dir = root_dir / "sample-dayClip1" / "sample-dayClip1"
+    (sample_dir / "frames").mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (W, H), (20, 20, 240)).save(sample_dir / "frames" / "dayClip1--00000.jpg")
+    pd.DataFrame(
+        [("dayTraining/dayClip1--00000.jpg", "stop", 10, 10, 30, 50, "sample-dayClip1", 0, "sample-dayClip1", 0)],
+        columns=cols,
+    ).to_csv(sample_dir / "frameAnnotationsBOX.csv", sep=";", index=False)
+
+
+class LisaLightClipLevelTest(unittest.TestCase):
+    def test_lisa_light_clip_level_origin_track_geometric_tracking_and_sample_skip(self):
+        cfg = yaml.safe_load((REPO / "configs/lisa_light.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = Path(d) / "lisa_light_kaggle"
+            _create_realistic_kaggle_lisa_light_dataset(data_dir, seed=17)
+
+            pre_df, excl_df, meta = scan_lisa_light_tracks_pre_dedup(data_dir, cfg)
+            self.assertEqual(meta["dataset"], "lisa_light")
+            self.assertEqual(meta["track_association_mode"], "geometric_iou")
+            self.assertEqual(meta["num_classes"], 3)
+            # 6 clips * 3 classes * 2 tracks = 36 stable tracks; 1 transition track excluded.
+            self.assertEqual(len(pre_df), 36)
+            self.assertIn("state_transition_in_track", set(excl_df["reason"].astype(str)))
+            self.assertTrue(all("sample-" not in p for p in meta["source_csv_files"]))
+            self.assertTrue(all("sample-" not in p for p in pre_df["frame0"].astype(str)))
+            self.assertTrue(all("dayClip10" not in p for p in pre_df[pre_df["origin_file"] == "dayClip1"]["frame0"].astype(str)))
+
+            pilot_info = {"pilot_ids": [], "pilot_pixel_hashes": [], "source": "not_applicable_non_gtsrb"}
+            pool, _, _, summary = build_proposal_manifest(pre_df, pilot_info, cfg, excl_df, pre_df)
+            self.assertEqual(summary["outer_split_group_effective"], "clip")
+            self.assertEqual(summary["lighting_counts"], {"day": 18, "night": 18})
+            clip_folds = pool.groupby("origin_file")["outer_fold"].nunique()
+            self.assertTrue((clip_folds == 1).all())
+
+    def test_lisa_light_constant_or_missing_track_frame_number_fallback(self):
+        cfg = yaml.safe_load((REPO / "configs/lisa_light.yaml").read_text(encoding="utf-8"))
+        cfg["lisa"]["min_tracks_per_class"] = 2
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = Path(d) / "lisa_light_fallback"
+            frames_dir = data_dir / "dayTrain" / "dayClip1" / "frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            cols = [
+                "Filename", "Annotation tag", "Upper left corner X", "Upper left corner Y",
+                "Lower right corner X", "Lower right corner Y",
+                "Origin file", "Origin frame number", "Origin track", "Origin track frame number",
+            ]
+            rows = []
+            for f_num in (0, 2, 4, 6, 9, 12, 15):
+                fn = f"dayClip1--{f_num:05d}.jpg"
+                im = Image.new("RGB", (160, 120), (120, 130, 140))
+                draw = ImageDraw.Draw(im)
+                _draw_light_patch(draw, "go", (20, 20, 36, 52), "day")
+                _draw_light_patch(draw, "stop", (90, 20, 106, 52), "day")
+                _draw_light_patch(draw, "go", (20, 70, 36, 102), "day")
+                _draw_light_patch(draw, "stop", (90, 70, 106, 102), "day")
+                im.save(frames_dir / fn)
+                for tag, bx in [("go", (20, 20, 36, 52)), ("stop", (90, 20, 106, 52)), ("go", (20, 70, 36, 102)), ("stop", (90, 70, 106, 102))]:
+                    # Constant "0" in Origin track frame number, empty Origin frame number -> filename fallback.
+                    rows.append((f"dayTraining/{fn}", tag, *bx, "dayClip1.mp4", "", "dayClip1.mp4", "0"))
+            pd.DataFrame(rows, columns=cols).to_csv(data_dir / "dayTrain" / "dayClip1" / "frameAnnotationsBOX.csv", sep=";", index=False)
+
+            pre_df, _, meta = scan_lisa_light_tracks_pre_dedup(data_dir, cfg)
+            self.assertEqual(len(pre_df), 4)
+            self.assertEqual(meta["track_association_mode"], "geometric_iou")
+            self.assertGreater(meta["frame_num_source_counts"]["filename_frame_number_fallback"], 0)
+
+    def test_lisa_light_clip_level_end_to_end_smoke_cpu(self):
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = Path(d) / "lisa_light_kaggle"
+            out_dir = Path(d) / "out_lisa_light_clip"
+            _create_realistic_kaggle_lisa_light_dataset(data_dir, seed=23)
+            res = run_proposal_all(
+                data_path=data_dir,
+                out_dir=out_dir,
+                config_path=REPO / "configs/lisa_light.yaml",
+                run_mode="smoke_test",
+                smoke_data_mode="dataset",
+                device_str="cpu",
+            )
+            self.assertTrue(res["s5"]["complete"])
+            self.assertEqual(res["s1"]["inventory_summary"].get("track_association_mode"), "geometric_iou")
+            for fname in (
+                "rq1_lighting_subgroup_summary.csv",
+                "rq1_day_to_night_shift.csv",
+                "rq2_lighting_oracle_comparison.csv",
+                "table_rq3_lighting_tradeoff.csv",
+                "figure_lighting_day_vs_night.png",
+            ):
+                self.assertTrue((out_dir / fname).is_file(), f"Missing output {fname}")
+
+    def test_lisa_light_notebook_valid_structure(self):
+        nb_path = REPO / "notebooks" / "run_voi_defer_lisa_light.ipynb"
+        self.assertTrue(nb_path.is_file(), f"Missing notebook {nb_path}")
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(nb["cells"]), 8)
+        self.assertEqual(nb["cells"][0]["cell_type"], "markdown")
+        code_cells = nb["cells"][1:]
+        self.assertEqual(len(code_cells), 7)
+        cell0_src = "".join(code_cells[0]["source"])
+        self.assertIn('"lisa_light"', cell0_src)
+        self.assertIn('"mbornoe/lisa-traffic-light-dataset"', cell0_src)
+        for idx, cell in enumerate(code_cells):
+            self.assertEqual(cell["cell_type"], "code")
+            self.assertEqual(cell["outputs"], [])
+            self.assertIsNone(cell["execution_count"])
+            ast.parse("".join(cell["source"]), filename=f"cell_{idx}")
 
 
 if __name__ == "__main__":

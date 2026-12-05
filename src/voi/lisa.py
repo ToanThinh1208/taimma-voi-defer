@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import re
 from pathlib import Path
@@ -65,6 +66,18 @@ def _find_lisa_light_csvs(path: Path, annotation_mode: str = "box") -> list[Path
     matches = [p for p in csv_files if p.name.lower() == target]
     if not matches and mode == "box":
         matches = [p for p in csv_files if p.name.lower() == "frameannotations.csv"]
+    if matches:
+        path_res = path.resolve()
+        non_sample = []
+        for p in matches:
+            try:
+                rel_parts = p.resolve().relative_to(path_res).parts
+            except ValueError:
+                rel_parts = p.parts
+            if not any(part.lower().startswith("sample-") for part in rel_parts):
+                non_sample.append(p)
+        if non_sample:
+            matches = non_sample
     return matches
 
 
@@ -227,6 +240,24 @@ def _index_images(root: Path) -> tuple[dict[str, Path], dict[str, list[Path]]]:
     return by_rel, by_name
 
 
+def _cached_file_hash(p: Path, hash_cache: dict[Path, str] | None) -> str:
+    if hash_cache is None:
+        return file_hash(p)
+    res = hash_cache.get(p)
+    if res is None:
+        res = file_hash(p)
+        hash_cache[p] = res
+    return res
+
+
+def _is_in_sample_dir(path: Path, root_res: Path) -> bool:
+    try:
+        rel_parts = path.resolve().relative_to(root_res).parts
+    except ValueError:
+        rel_parts = path.parts
+    return any(part.lower().startswith("sample-") for part in rel_parts)
+
+
 def _resolve_lisa_image_path(
     root: Path,
     csv_dir: Path,
@@ -234,6 +265,7 @@ def _resolve_lisa_image_path(
     by_rel: dict[str, Path],
     by_name: dict[str, list[Path]],
     clip_hint: str | None = None,
+    hash_cache: dict[Path, str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve an image path from LISA Filename column; return (rel_posix, failure_reason)."""
     root_res = root.resolve()
@@ -255,6 +287,8 @@ def _resolve_lisa_image_path(
     if not cands:
         return None, "missing_image_file"
 
+    csv_is_sample = _is_in_sample_dir(csv_dir, root_res)
+
     # 1b. Case-insensitive relative / suffix match among basename candidates.
     norm_low = norm_fn.lower()
     suffix = "/" + norm_low
@@ -263,20 +297,28 @@ def _resolve_lisa_image_path(
         rel_low = p_cand.relative_to(root_res).as_posix().lower()
         if rel_low == norm_low or rel_low.endswith(suffix):
             suffix_cands.append(p_cand)
+    if not csv_is_sample:
+        non_sample_suffix = [c for c in suffix_cands if not _is_in_sample_dir(c, root_res)]
+        if non_sample_suffix:
+            suffix_cands = non_sample_suffix
     if len(suffix_cands) == 1:
         return suffix_cands[0].relative_to(root_res).as_posix(), None
     if len(suffix_cands) > 1:
-        hashes = {file_hash(c) for c in suffix_cands}
+        hashes = {_cached_file_hash(c, hash_cache) for c in suffix_cands}
         if len(hashes) == 1:
             chosen = sorted(suffix_cands, key=lambda c: (len(c.parts), c.as_posix()))[0]
             return chosen.relative_to(root_res).as_posix(), None
 
     # 2. Basename lookup (handles Kaggle dayTraining/ -> dayTrain/dayClipX/frames/ quirks).
-
     filtered = list(cands)
+    if not csv_is_sample:
+        non_sample = [c for c in filtered if not _is_in_sample_dir(c, root_res)]
+        if non_sample:
+            filtered = non_sample
     if clip_hint:
         hint_low = clip_hint.lower()
-        hinted = [c for c in filtered if hint_low in c.as_posix().lower()]
+        pat = re.compile(rf"(?<![a-z0-9]){re.escape(hint_low)}(?![a-z0-9])")
+        hinted = [c for c in filtered if pat.search(c.parent.as_posix().lower())]
         if hinted:
             filtered = hinted
     frames_cands = [c for c in filtered if "frames" in [pt.lower() for pt in c.parts]]
@@ -287,7 +329,7 @@ def _resolve_lisa_image_path(
         return filtered[0].relative_to(root_res).as_posix(), None
 
     # Multiple candidates (e.g. doubly extracted Kaggle archive): safe iff identical file bytes.
-    hashes = {file_hash(c) for c in filtered}
+    hashes = {_cached_file_hash(c, hash_cache) for c in filtered}
     if len(hashes) == 1:
         chosen = sorted(filtered, key=lambda c: (len(c.parts), c.as_posix()))[0]
         return chosen.relative_to(root_res).as_posix(), None
@@ -378,6 +420,261 @@ def _extract_clip_name(csv_rel: str, origin_file: str, raw_filename: str) -> str
     return Path(csv_rel).parent.name or "clip_0"
 
 
+def _parse_filename_frame_num(raw_filename: str) -> int | None:
+    """Extract trailing frame index from LISA filenames like dayClip1--00042.jpg."""
+    name = Path(str(raw_filename).replace("\\", "/")).name
+    m = re.search(r"--(\d+)\.[^.]+$", name)
+    if not m:
+        m = re.search(r"(\d+)\.[^.]+$", name)
+    if not m:
+        return None
+    return _parse_int_opt(m.group(1))
+
+
+def _is_clip_level_origin_track(origin_track: str, clip_name: str, origin_file: str) -> bool:
+    """Return True when Origin track identifies the whole clip rather than a single object."""
+    ot = str(origin_track or "").strip()
+    if not ot:
+        return True
+    ot_norm = ot.replace("\\", "/").strip().lower()
+    clip_low = str(clip_name or "").strip().lower()
+    if clip_low and (ot_norm == clip_low or Path(ot_norm).stem == clip_low):
+        return True
+    of_norm = str(origin_file or "").strip().replace("\\", "/").lower()
+    if of_norm and ot_norm == of_norm:
+        return True
+    return False
+
+
+def _bbox_iou(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> float:
+    ix1 = max(b1[0], b2[0])
+    iy1 = max(b1[1], b2[1])
+    ix2 = min(b1[2], b2[2])
+    iy2 = min(b1[3], b2[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    a1 = max(0.0, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+    a2 = max(0.0, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+    denom = a1 + a2 - inter
+    return float(inter / denom) if denom > 0.0 else 0.0
+
+
+def _solve_assignment(cost_matrix: np.ndarray) -> list[tuple[int, int]]:
+    """Solve 1-to-1 min-cost matching over finite/eligible entries (< 1e5)."""
+    n_rows, n_cols = cost_matrix.shape
+    if n_rows == 0 or n_cols == 0:
+        return []
+    try:
+        from scipy.optimize import linear_sum_assignment
+
+        r_ind, c_ind = linear_sum_assignment(cost_matrix)
+        return [
+            (int(r), int(c))
+            for r, c in zip(r_ind.tolist(), c_ind.tolist())
+            if float(cost_matrix[r, c]) < 1e5
+        ]
+    except Exception:
+        candidates = []
+        for r in range(n_rows):
+            for c in range(n_cols):
+                val = float(cost_matrix[r, c])
+                if val < 1e5:
+                    candidates.append((val, r, c))
+        candidates.sort()
+        used_r: set[int] = set()
+        used_c: set[int] = set()
+        matches: list[tuple[int, int]] = []
+        for _, r, c in candidates:
+            if r not in used_r and c not in used_c:
+                used_r.add(r)
+                used_c.add(c)
+                matches.append((r, c))
+        return matches
+
+
+def _associate_clip_detections_geometric(detections: list[dict], l_cfg: dict) -> list[dict]:
+    """Associate per-frame bounding boxes into physical object tracks purely geometrically (no label leakage)."""
+    if not detections:
+        return []
+
+    max_frame_gap = int(l_cfg.get("track_max_frame_gap", 3))
+    min_iou = float(l_cfg.get("track_min_iou", 0.15))
+    max_norm_dist = float(l_cfg.get("track_max_norm_dist", 1.25))
+    max_px_per_frame = float(l_cfg.get("track_max_px_per_frame", 45.0))
+
+    by_frame: dict[int, list[dict]] = {}
+    for det in detections:
+        by_frame.setdefault(int(det["frame_num"]), []).append(det)
+
+    # Deduplicate exact-same boxes within each frame without dropping conflicting tags.
+    dedup_by_frame: dict[int, list[dict]] = {}
+    for f_num, dets in sorted(by_frame.items()):
+        seen_boxes: dict[tuple[float, float, float, float], dict] = {}
+        ordered_dets = sorted(
+            dets,
+            key=lambda d: (
+                float(d["bbox"][0]),
+                float(d["bbox"][1]),
+                float(d["bbox"][2]),
+                float(d["bbox"][3]),
+                str(d["raw_fn"]),
+                str(d["tag"]),
+            ),
+        )
+        for d in ordered_dets:
+            b = d["bbox"]
+            b_key = (round(b[0], 1), round(b[1], 1), round(b[2], 1), round(b[3], 1))
+            if b_key in seen_boxes:
+                seen_boxes[b_key]["tags"].add(str(d["tag"]))
+            else:
+                entry = dict(d)
+                entry["tags"] = {str(d["tag"])}
+                seen_boxes[b_key] = entry
+        dedup_by_frame[f_num] = list(seen_boxes.values())
+
+    active_tracks: list[dict] = []
+    finished_tracks: list[dict] = []
+
+    for f_num in sorted(dedup_by_frame.keys()):
+        still_active: list[dict] = []
+        for trk in active_tracks:
+            if (f_num - int(trk["last_frame"])) > max_frame_gap:
+                finished_tracks.append(trk)
+            else:
+                still_active.append(trk)
+        active_tracks = still_active
+
+        cur_dets = dedup_by_frame[f_num]
+        if active_tracks and cur_dets:
+            cost_mat = np.full((len(active_tracks), len(cur_dets)), 1e6, dtype=np.float64)
+            for ti, trk in enumerate(active_tracks):
+                dt = int(f_num - int(trk["last_frame"]))
+                if dt < 1 or dt > max_frame_gap:
+                    continue
+                b1 = trk["last_obs"]["bbox"]
+                w1 = max(1.0, b1[2] - b1[0])
+                h1 = max(1.0, b1[3] - b1[1])
+                cx1 = 0.5 * (b1[0] + b1[2])
+                cy1 = 0.5 * (b1[1] + b1[3])
+                area1 = w1 * h1
+
+                if trk["prev_obs"] is not None:
+                    pb = trk["prev_obs"]["bbox"]
+                    pdt = max(1, int(trk["last_obs"]["frame_num"]) - int(trk["prev_obs"]["frame_num"]))
+                    pcx = 0.5 * (pb[0] + pb[2])
+                    pcy = 0.5 * (pb[1] + pb[3])
+                    vx = max(-40.0, min(40.0, (cx1 - pcx) / float(pdt)))
+                    vy = max(-40.0, min(40.0, (cy1 - pcy) / float(pdt)))
+                else:
+                    vx, vy = 0.0, 0.0
+
+                pred_cx = cx1 + vx * float(dt)
+                pred_cy = cy1 + vy * float(dt)
+                shifted_b1 = (b1[0] + vx * dt, b1[1] + vy * dt, b1[2] + vx * dt, b1[3] + vy * dt)
+
+                for di, det in enumerate(cur_dets):
+                    b2 = det["bbox"]
+                    w2 = max(1.0, b2[2] - b2[0])
+                    h2 = max(1.0, b2[3] - b2[1])
+                    cx2 = 0.5 * (b2[0] + b2[2])
+                    cy2 = 0.5 * (b2[1] + b2[3])
+                    area2 = w2 * h2
+
+                    area_ratio = max(area1, area2) / max(1.0, min(area1, area2))
+                    if area_ratio > (2.5 + 0.5 * float(dt)):
+                        continue
+
+                    iou = max(_bbox_iou(b1, b2), _bbox_iou(shifted_b1, b2))
+                    dist = math.hypot(cx2 - pred_cx, cy2 - pred_cy)
+                    scale = max(math.hypot(w1, h1), math.hypot(w2, h2), 16.0)
+                    norm_dist = dist / (scale * (1.0 + 0.35 * float(dt - 1)))
+
+                    eligible = (iou >= min_iou) or (
+                        norm_dist <= max_norm_dist and dist <= (max_px_per_frame * float(dt))
+                    )
+                    if eligible:
+                        cost_mat[ti, di] = (
+                            (1.0 - iou)
+                            + 0.5 * norm_dist
+                            + 0.1 * abs(math.log(max(area2, 1.0) / max(area1, 1.0)))
+                        )
+
+            matches = _solve_assignment(cost_mat)
+        else:
+            matches = []
+
+        matched_trks = {ti for ti, _ in matches}
+        matched_dets = {di for _, di in matches}
+
+        for ti, di in matches:
+            trk = active_tracks[ti]
+            det = cur_dets[di]
+            trk["prev_obs"] = trk["last_obs"]
+            trk["last_obs"] = det
+            trk["last_frame"] = int(f_num)
+            trk["frames"][int(f_num)] = det
+            trk["tags"].update(det["tags"])
+
+        for di, det in enumerate(cur_dets):
+            if di in matched_dets:
+                continue
+            active_tracks.append({
+                "origin_file": det["clip_name"],
+                "lighting_condition": det["lighting_condition"],
+                "source_split": det["source_split"],
+                "frames": {int(f_num): det},
+                "tags": set(det["tags"]),
+                "prev_obs": None,
+                "last_obs": det,
+                "last_frame": int(f_num),
+                "dup_frame": False,
+            })
+
+    all_tracks = finished_tracks + active_tracks
+    all_tracks.sort(
+        key=lambda t: (
+            min(t["frames"].keys()),
+            t["frames"][min(t["frames"].keys())]["bbox"][0],
+            t["frames"][min(t["frames"].keys())]["bbox"][1],
+        )
+    )
+    clip_name = all_tracks[0]["origin_file"]
+    for idx_k, trk in enumerate(all_tracks):
+        trk["origin_track"] = f"{clip_name}__geo_{idx_k:05d}"
+    return all_tracks
+
+
+def _select_bucket_frame_source(rows: list[dict]) -> str:
+    """Choose the best non-degenerate frame-number field for a LISA Light bucket."""
+    candidates = (
+        ("t_track", "origin_track_frame_number"),
+        ("t_orig", "origin_frame_number_fallback"),
+        ("t_file", "filename_frame_number_fallback"),
+    )
+    best_key = "t_track"
+    best_score = (-1, -1)
+    for field_key, _ in candidates:
+        fn_by_num: dict[int, set[str]] = {}
+        valid_count = 0
+        for r in rows:
+            val = r.get(field_key)
+            if val is None:
+                continue
+            valid_count += 1
+            fn_by_num.setdefault(int(val), set()).add(str(r["raw_fn"]))
+        if valid_count == 0:
+            continue
+        non_degenerate = all(len(fns) == 1 for fns in fn_by_num.values())
+        score = (1 if non_degenerate else 0, valid_count)
+        if score > best_score:
+            best_score = score
+            best_key = field_key
+    return best_key
+
+
 def _scan_lisa_common(
     root: Path,
     csv_records: list[tuple[Path, str]],
@@ -392,28 +689,40 @@ def _scan_lisa_common(
     exclude_on_another_road = bool(l_cfg.get("exclude_on_another_road", True))
     exclude_occluded = bool(l_cfg.get("exclude_occluded", False))
     exclude_state_transitions = bool(l_cfg.get("exclude_state_transition_tracks", True))
+    track_assoc_cfg = str(l_cfg.get("track_association", "auto")).lower()
     label_map = l_cfg.get("label_map") or {}
 
     root = Path(root).resolve()
     by_rel, by_name = _index_images(root)
+    hash_cache: dict[Path, str] = {}
+    img_size_cache: dict[str, tuple[int, int]] = {}
 
     exclusions: list[dict] = []
     tracks: dict[tuple[str, str], dict] = {}
+    light_buckets: dict[tuple[str, str], list[dict]] = {}
     total_csv_rows = 0
-    frame_num_source_counts = {"origin_track_frame_number": 0, "origin_frame_number_fallback": 0}
+    frame_num_source_counts = {
+        "origin_track_frame_number": 0,
+        "origin_frame_number_fallback": 0,
+        "filename_frame_number_fallback": 0,
+    }
     raw_tag_counts: dict[str, int] = {}
+    assoc_summary = {"origin_track_buckets": 0, "geometric_iou_buckets": 0, "origin_track_tracks": 0, "geometric_iou_tracks": 0}
 
     for csv_path, csv_rel in csv_records:
         df = _read_lisa_csv(csv_path)
         total_csv_rows += int(len(df))
-        req_cols = ["filename", "annotation_tag", "x1", "y1", "x2", "y2", "origin_track"]
+        if dataset_name == "lisa_light":
+            req_cols = ["filename", "annotation_tag", "x1", "y1", "x2", "y2"]
+        else:
+            req_cols = ["filename", "annotation_tag", "x1", "y1", "x2", "y2", "origin_track"]
         missing = [c for c in req_cols if c not in df.columns]
         if missing:
             raise ValueError(f"LISA CSV {csv_path} missing required columns {missing}; found {list(df.columns)}")
 
         has_track_fnum = "origin_track_frame_number" in df.columns
         has_orig_fnum = "origin_frame_number" in df.columns
-        if not has_track_fnum and not has_orig_fnum:
+        if dataset_name != "lisa_light" and not has_track_fnum and not has_orig_fnum:
             raise ValueError(f"LISA CSV {csv_path} missing both 'Origin track frame number' and 'Origin frame number'")
 
         for row_idx, row in enumerate(df.to_dict("records")):
@@ -434,7 +743,7 @@ def _scan_lisa_common(
                 continue
             raw_tag_counts[tag] = raw_tag_counts.get(tag, 0) + 1
 
-            if not origin_track:
+            if dataset_name != "lisa_light" and not origin_track:
                 exclusions.append({
                     "track_id": f"{csv_rel}:row_{row_idx}",
                     "class_id": -1,
@@ -464,30 +773,28 @@ def _scan_lisa_common(
                     })
                     continue
 
-            t_num = _parse_int_opt(row.get("origin_track_frame_number", "")) if has_track_fnum else None
-            if t_num is not None:
-                frame_num_source_counts["origin_track_frame_number"] += 1
+            t_track = _parse_int_opt(row.get("origin_track_frame_number", "")) if has_track_fnum else None
+            t_orig = _parse_int_opt(row.get("origin_frame_number", "")) if has_orig_fnum else None
+            t_file = _parse_filename_frame_num(raw_fn) if dataset_name == "lisa_light" else None
+
+            if dataset_name != "lisa_light":
+                if t_track is not None:
+                    t_num = t_track
+                    frame_num_source_counts["origin_track_frame_number"] += 1
+                else:
+                    t_num = t_orig
+                    if t_num is None:
+                        exclusions.append({
+                            "track_id": f"{origin_file or csv_rel}|{origin_track}",
+                            "class_id": -1,
+                            "reason": "missing_frame_number",
+                            "category": "identity_conflict",
+                            "detail": f"tag={tag}, file={raw_fn}",
+                        })
+                        continue
+                    frame_num_source_counts["origin_frame_number_fallback"] += 1
             else:
-                if dataset_name == "lisa_light":
-                    exclusions.append({
-                        "track_id": f"{origin_file or csv_rel}|{origin_track}",
-                        "class_id": -1,
-                        "reason": "missing_origin_track_frame_number",
-                        "category": "identity_conflict",
-                        "detail": f"tag={tag}, file={raw_fn}",
-                    })
-                    continue
-                t_num = _parse_int_opt(row.get("origin_frame_number", "")) if has_orig_fnum else None
-                if t_num is None:
-                    exclusions.append({
-                        "track_id": f"{origin_file or csv_rel}|{origin_track}",
-                        "class_id": -1,
-                        "reason": "missing_frame_number",
-                        "category": "identity_conflict",
-                        "detail": f"tag={tag}, file={raw_fn}",
-                    })
-                    continue
-                frame_num_source_counts["origin_frame_number_fallback"] += 1
+                t_num = t_track if t_track is not None else (t_orig if t_orig is not None else t_file)
 
             x1 = _parse_float_opt(row.get("x1"))
             y1 = _parse_float_opt(row.get("y1"))
@@ -495,7 +802,7 @@ def _scan_lisa_common(
             y2 = _parse_float_opt(row.get("y2"))
             if None in (x1, y1, x2, y2) or x2 <= x1 or y2 <= y1 or (x2 - x1) < min_roi_side_px or (y2 - y1) < min_roi_side_px:
                 exclusions.append({
-                    "track_id": f"{origin_file or csv_rel}|{origin_track}",
+                    "track_id": f"{origin_file or csv_rel}|{origin_track or raw_fn}",
                     "class_id": -1,
                     "reason": "invalid_roi",
                     "category": "invalid_roi",
@@ -506,21 +813,35 @@ def _scan_lisa_common(
             if dataset_name == "lisa_light":
                 clip_name = _extract_clip_name(csv_rel, origin_file, raw_fn)
                 lighting, src_split = _infer_lighting_and_split(csv_rel, origin_file, raw_fn)
-                group_origin = clip_name
-            else:
-                clip_name = origin_file or Path(csv_rel).parent.as_posix()
-                lighting = "day"
-                src_split = "all"
-                group_origin = origin_file or csv_rel
+                eff_origin_track = origin_track or clip_name
+                is_clip_lvl = _is_clip_level_origin_track(eff_origin_track, clip_name, origin_file)
+                bucket_key = "__clip__" if is_clip_lvl else eff_origin_track
+                light_buckets.setdefault((clip_name, bucket_key), []).append({
+                    "raw_fn": raw_fn,
+                    "csv_dir": csv_path.parent,
+                    "csv_rel": csv_rel,
+                    "clip_hint": _infer_clip_hint(raw_fn, origin_file, csv_rel),
+                    "clip_name": clip_name,
+                    "origin_track": eff_origin_track,
+                    "lighting_condition": lighting,
+                    "source_split": src_split,
+                    "tag": tag,
+                    "bbox": (x1, y1, x2, y2),
+                    "t_track": t_track,
+                    "t_orig": t_orig,
+                    "t_file": t_file,
+                })
+                continue
 
+            group_origin = origin_file or csv_rel
             trk_key = (group_origin, origin_track)
             trk_entry = tracks.setdefault(
                 trk_key,
                 {
                     "origin_file": group_origin,
                     "origin_track": origin_track,
-                    "lighting_condition": lighting,
-                    "source_split": src_split,
+                    "lighting_condition": "day",
+                    "source_split": "all",
                     "frames": {},
                     "tags": set(),
                     "dup_frame": False,
@@ -540,6 +861,78 @@ def _scan_lisa_common(
                 "bbox": (x1, y1, x2, y2),
                 "frame_num": int(t_num),
             }
+
+    if dataset_name == "lisa_light":
+        src_count_names = {
+            "t_track": "origin_track_frame_number",
+            "t_orig": "origin_frame_number_fallback",
+            "t_file": "filename_frame_number_fallback",
+        }
+        for (clip_name, bucket_key), b_rows in sorted(light_buckets.items()):
+            f_field = _select_bucket_frame_source(b_rows)
+            valid_dets: list[dict] = []
+            bboxes_by_frame: dict[int, set[tuple[float, float, float, float]]] = {}
+            for r in b_rows:
+                f_val = r.get(f_field)
+                if f_val is None:
+                    # Try remaining frame-number fields before excluding.
+                    alt_field = next((fk for fk in ("t_track", "t_orig", "t_file") if r.get(fk) is not None), None)
+                    if alt_field is None:
+                        exclusions.append({
+                            "track_id": f"{clip_name}|{r['origin_track']}",
+                            "class_id": -1,
+                            "reason": "missing_frame_number",
+                            "category": "identity_conflict",
+                            "detail": f"tag={r['tag']}, file={r['raw_fn']}",
+                        })
+                        continue
+                    f_val = r[alt_field]
+                    frame_num_source_counts[src_count_names[alt_field]] += 1
+                else:
+                    frame_num_source_counts[src_count_names[f_field]] += 1
+                det = dict(r)
+                det["frame_num"] = int(f_val)
+                valid_dets.append(det)
+                b = det["bbox"]
+                bboxes_by_frame.setdefault(int(f_val), set()).add(
+                    (round(b[0], 1), round(b[1], 1), round(b[2], 1), round(b[3], 1))
+                )
+
+            if not valid_dets:
+                continue
+
+            has_multi_box_frame = any(len(bset) > 1 for bset in bboxes_by_frame.values())
+            use_geo = (track_assoc_cfg == "iou") or (
+                track_assoc_cfg == "auto" and (bucket_key == "__clip__" or has_multi_box_frame)
+            )
+            if use_geo:
+                assoc_summary["geometric_iou_buckets"] += 1
+                geo_tracks = _associate_clip_detections_geometric(valid_dets, l_cfg)
+                assoc_summary["geometric_iou_tracks"] += int(len(geo_tracks))
+                for g_trk in geo_tracks:
+                    tracks[(clip_name, g_trk["origin_track"])] = g_trk
+            else:
+                assoc_summary["origin_track_buckets"] += 1
+                trk_entry = {
+                    "origin_file": clip_name,
+                    "origin_track": bucket_key,
+                    "lighting_condition": valid_dets[0]["lighting_condition"],
+                    "source_split": valid_dets[0]["source_split"],
+                    "frames": {},
+                    "tags": set(),
+                    "dup_frame": False,
+                }
+                for det in valid_dets:
+                    f_num = int(det["frame_num"])
+                    trk_entry["tags"].add(det["tag"])
+                    if f_num in trk_entry["frames"]:
+                        prev = trk_entry["frames"][f_num]
+                        if prev["raw_fn"] != det["raw_fn"] or prev["bbox"] != det["bbox"]:
+                            trk_entry["dup_frame"] = True
+                        continue
+                    trk_entry["frames"][f_num] = det
+                tracks[(clip_name, bucket_key)] = trk_entry
+                assoc_summary["origin_track_tracks"] += 1
 
     candidate_rows = []
     for idx_t, ((grp_origin, orig_track), entry) in enumerate(sorted(tracks.items())):
@@ -586,8 +979,12 @@ def _scan_lisa_common(
             })
             continue
 
-        rel0, err0 = _resolve_lisa_image_path(root, f0["csv_dir"], f0["raw_fn"], by_rel, by_name, f0["clip_hint"])
-        rel15, err15 = _resolve_lisa_image_path(root, f15["csv_dir"], f15["raw_fn"], by_rel, by_name, f15["clip_hint"])
+        rel0, err0 = _resolve_lisa_image_path(
+            root, f0["csv_dir"], f0["raw_fn"], by_rel, by_name, f0["clip_hint"], hash_cache=hash_cache
+        )
+        rel15, err15 = _resolve_lisa_image_path(
+            root, f15["csv_dir"], f15["raw_fn"], by_rel, by_name, f15["clip_hint"], hash_cache=hash_cache
+        )
         if rel0 is None or rel15 is None:
             exclusions.append({
                 "track_id": tid,
@@ -601,10 +998,18 @@ def _scan_lisa_common(
         p0 = root / rel0
         p15 = root / rel15
         try:
-            with Image.open(p0) as im0:
-                w0, h0 = im0.size
-            with Image.open(p15) as im15:
-                w15, h15 = im15.size
+            if rel0 in img_size_cache:
+                w0, h0 = img_size_cache[rel0]
+            else:
+                with Image.open(p0) as im0:
+                    w0, h0 = im0.size
+                img_size_cache[rel0] = (int(w0), int(h0))
+            if rel15 in img_size_cache:
+                w15, h15 = img_size_cache[rel15]
+            else:
+                with Image.open(p15) as im15:
+                    w15, h15 = im15.size
+                img_size_cache[rel15] = (int(w15), int(h15))
         except Exception as exc:
             exclusions.append({
                 "track_id": tid,
@@ -674,7 +1079,15 @@ def _scan_lisa_common(
 
     cand_df = pd.DataFrame(candidate_rows)
     if cand_df.empty:
-        raise ValueError(f"No valid tracks extracted for {dataset_name} under {root}")
+        excl_counts: dict[str, int] = {}
+        for ex in exclusions:
+            r = str(ex.get("reason", "unknown"))
+            excl_counts[r] = excl_counts.get(r, 0) + 1
+        top_excl = sorted(excl_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        raise ValueError(
+            f"No valid tracks extracted for {dataset_name} under {root} "
+            f"(csvs={len(csv_records)}, rows={total_csv_rows}, tracks={len(tracks)}, top_exclusions={top_excl})"
+        )
 
     tag_counts = cand_df["class_name"].value_counts().to_dict()
     kept_tags = sorted(t for t, cnt in tag_counts.items() if int(cnt) >= min_tracks_per_class)
@@ -726,6 +1139,17 @@ def _scan_lisa_common(
         "min_tracks_per_class": int(min_tracks_per_class),
         "frame_num_source_counts": frame_num_source_counts,
     }
+    if dataset_name == "lisa_light":
+        has_ot = assoc_summary["origin_track_tracks"] > 0
+        has_geo = assoc_summary["geometric_iou_tracks"] > 0
+        if has_ot and has_geo:
+            assoc_mode = "mixed"
+        elif has_geo:
+            assoc_mode = "geometric_iou"
+        else:
+            assoc_mode = "origin_track"
+        scan_meta["track_association_mode"] = assoc_mode
+        scan_meta["track_association_summary"] = assoc_summary
     return pre_dedup_df, pre_excl_df.reset_index(drop=True), scan_meta
 
 

@@ -46,7 +46,7 @@ PYTHONPATH=src python -m voi.run --mode proposal --dataset lisa_light --run-mode
 PYTHONPATH=src python -m voi.run --data /duong/dan/gtsrb --out results --device cpu
 ```
 
-Cấu hình chuẩn nằm trong [configs/gtsrb.yaml](configs/gtsrb.yaml), [configs/lisa_sign.yaml](configs/lisa_sign.yaml) và [configs/lisa_light.yaml](configs/lisa_light.yaml) (mục `proposal:` / `lisa:`), notebook chạy LISA trên Kaggle nằm ở [notebooks/run_voi_defer_lisa.ipynb](notebooks/run_voi_defer_lisa.ipynb) và quy tắc chi tiết nằm trong [RULE_LOGIC.md](RULE_LOGIC.md).
+Cấu hình chuẩn nằm trong [configs/gtsrb.yaml](configs/gtsrb.yaml), [configs/lisa_sign.yaml](configs/lisa_sign.yaml) và [configs/lisa_light.yaml](configs/lisa_light.yaml) (mục `proposal:` / `lisa:`), notebook chạy LISA trên Kaggle nằm ở [notebooks/run_voi_defer_lisa.ipynb](notebooks/run_voi_defer_lisa.ipynb) (`lisa_sign`) và [notebooks/run_voi_defer_lisa_light.ipynb](notebooks/run_voi_defer_lisa_light.ipynb) (`lisa_light`), và quy tắc chi tiết nằm trong [RULE_LOGIC.md](RULE_LOGIC.md).
 
 ## Đầu ra bổ sung cho LISA Traffic Sign & LISA Traffic Light
 
